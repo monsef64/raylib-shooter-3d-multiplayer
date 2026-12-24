@@ -10,6 +10,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -240,6 +241,7 @@ struct PlayerEnt {
     WeaponId weapon = WeaponId::M4;
     int rockets = 0;               // authoritative rocket count (host)
     double rocketGateUntil = 0.0;  // host rate-limit for RPG fire
+    bool god = false;              // console cheat: host ignores damage to this ent
 };
 
 struct BotBrain {
@@ -518,6 +520,18 @@ void main()
     float shakeAmp = 0.0f;
     std::vector<Toast> toasts;
 
+    // ---- Developer console (backtick key) ---------------------------------------
+    struct ConsoleLine { std::string text; int kind = 0; }; // kind: like Toast
+    std::vector<ConsoleLine> consoleLog;
+    bool consoleOpen = false;
+    char consoleBuf[128] = {};
+    int consoleLen = 0;
+    std::vector<std::string> consoleHistory;
+    int consoleHistoryIdx = -1;
+    bool godMode = false;       // local mirror of LocalEnt()->god
+    bool noTargetCheat = false; // bots ignore the local player (host)
+    double offlineChatToastAt = -100.0;
+
     std::vector<TracerFx> tracers;
     std::vector<Particle> particles;
     std::vector<FeedItem> feed;
@@ -566,6 +580,13 @@ void main()
         rpgAvailable = true;
         rpgRespawnAt = -1.0;
         toasts.clear();
+        consoleOpen = false;
+        consoleLog.clear();
+        consoleBuf[0] = '\0';
+        consoleLen = 0;
+        godMode = false;
+        noTargetCheat = false;
+        localBody.noclip = false;
         shakeAmp = 0.0f;
         recoil = 0.0f;
         muzzleTimer = 0.0f;
@@ -625,6 +646,24 @@ void main()
         t.life = kind == 3 ? 5.0f : 4.0f;
         toasts.push_back(std::move(t));
         if (toasts.size() > 4) toasts.erase(toasts.begin());
+    };
+
+    auto AddConsoleLine = [&](const std::string &text, int kind = 0) {
+        consoleLog.push_back({text, kind});
+        if (consoleLog.size() > 60) consoleLog.erase(consoleLog.begin());
+    };
+
+    auto SetConsoleOpen = [&](bool open) {
+        if (consoleOpen == open) return;
+        consoleOpen = open;
+        if (open) {
+            consoleLen = 0;
+            consoleBuf[0] = '\0';
+            consoleHistoryIdx = static_cast<int>(consoleHistory.size());
+            if (state == AppState::InGame) EnableCursor();
+        } else if (state == AppState::InGame) {
+            DisableCursor();
+        }
     };
 
     auto SwitchWeapon = [&](WeaponId w) {
@@ -690,6 +729,7 @@ void main()
 
     applyDamageHost = [&](PlayerEnt *victim, uint32_t attackerId, uint32_t damage, uint32_t seq) {
         if (!victim || !victim->alive) return;
+        if (victim->god) return; // console god cheat
         victim->health = damage >= victim->health ? 0 : victim->health - damage;
         victim->hitFlash = 0.18f;
         if (!offline) {
@@ -1185,7 +1225,6 @@ void main()
                 BroadcastHealthSync(e);
                 transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
                 AddFeed(name + " joined", Color{170, 230, 170, 255});
-                AddChat(name, "joined the game");
                 break;
             }
             case Pkt::PlayerState: {
@@ -1243,7 +1282,8 @@ void main()
                 ChatMsg chat;
                 if (!ParseChat(msg.data, chat) || chat.text.empty()) break;
                 PlayerEnt *e = EntOf(it->second);
-                std::string fromName = e ? e->name : chat.fromName;
+                if (!e || e->isBot) break; // chat is for real players only
+                std::string fromName = e->name;
                 transport->Broadcast(MakeChat(it->second, fromName, chat.text.substr(0, 96)),
                                      msg.peer);
                 AddChat(fromName, chat.text.substr(0, 96));
@@ -1442,7 +1482,10 @@ void main()
         }
         case Pkt::Chat: {
             ChatMsg chat;
-            if (ParseChat(msg.data, chat)) AddChat(chat.fromName, chat.text);
+            if (!ParseChat(msg.data, chat)) break;
+            PlayerEnt *sender = EntOf(chat.fromId);
+            if (chat.fromId >= 900 || (sender && sender->isBot)) break; // bots don't chat
+            AddChat(chat.fromName, chat.text);
             break;
         }
         case Pkt::Leave: {
@@ -1551,6 +1594,7 @@ void main()
             for (auto &kv : ents) {
                 PlayerEnt &o = kv.second;
                 if (o.id == ent->id || !o.alive) continue;
+                if (o.id == localId && noTargetCheat) continue; // console cheat
                 Vec3 oPos = o.id == localId ? localBody.pos : o.body.pos;
                 float d = Length(oPos - ent->body.pos);
                 if (d >= bestDist) continue;
@@ -1630,6 +1674,152 @@ void main()
         }
     };
 
+    // ---- Developer console commands (toggle with `) ----------------------------
+    auto ExecConsole = [&](const std::string &input) {
+        auto trim = [](const std::string &s) {
+            size_t b = s.find_first_not_of(" \t\r\n");
+            if (b == std::string::npos) return std::string();
+            size_t e = s.find_last_not_of(" \t\r\n");
+            return s.substr(b, e - b + 1);
+        };
+        std::string line = trim(input);
+        if (line.empty()) return;
+        std::string cmd = line, arg;
+        size_t sp = line.find(' ');
+        if (sp != std::string::npos) {
+            cmd = line.substr(0, sp);
+            arg = trim(line.substr(sp + 1));
+        }
+        for (char &ch : cmd) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        auto parseOnOff = [&](bool cur) {
+            if (arg.empty()) return !cur;
+            if (arg == "on" || arg == "1" || arg == "true" || arg == "enable") return true;
+            if (arg == "off" || arg == "0" || arg == "false" || arg == "disable") return false;
+            return !cur;
+        };
+        auto hostOnly = [&]() {
+            AddConsoleLine("'" + cmd + "' requires host/offline (you are a client).", 3);
+        };
+
+        if (cmd == "help") {
+            AddConsoleLine("Commands (` or Esc closes, Up/Down = history):");
+            AddConsoleLine("  noclip [on|off]   fly through walls (Space up, Ctrl down)");
+            AddConsoleLine("  god [on|off]      invulnerable (host/offline)");
+            AddConsoleLine("  notarget [on|off] bots ignore you (host/offline)");
+            AddConsoleLine("  give rpg          RPG + 3 rockets, auto-equipped (host/offline)");
+            AddConsoleLine("  give ammo         refill all weapons + 3 rockets (host/offline)");
+            AddConsoleLine("  heal              full health / respawn if dead (host/offline)");
+            AddConsoleLine("  kill              suicide (host/offline)");
+            AddConsoleLine("  addbot [n]        add n bots (host/offline)");
+            AddConsoleLine("  map / version / echo <text> / clear");
+        } else if (cmd == "clear") {
+            consoleLog.clear();
+        } else if (cmd == "echo") {
+            AddConsoleLine(arg);
+        } else if (cmd == "noclip") {
+            localBody.noclip = parseOnOff(localBody.noclip);
+            AddConsoleLine(std::string("Noclip ") + (localBody.noclip ? "ON" : "OFF"),
+                           localBody.noclip ? 1 : 0);
+        } else if (cmd == "god") {
+            if (!isHost) { hostOnly(); }
+            else if (PlayerEnt *me = LocalEnt()) {
+                godMode = parseOnOff(godMode);
+                me->god = godMode;
+                AddConsoleLine(std::string("God mode ") + (godMode ? "ON - invulnerable" : "OFF"),
+                               godMode ? 1 : 0);
+            } else AddConsoleLine("No local player yet.", 3);
+        } else if (cmd == "notarget") {
+            if (!isHost) { hostOnly(); }
+            else {
+                noTargetCheat = parseOnOff(noTargetCheat);
+                AddConsoleLine(std::string("Bots ignore you: ") + (noTargetCheat ? "ON" : "OFF"),
+                               noTargetCheat ? 1 : 0);
+            }
+        } else if (cmd == "give") {
+            if (!isHost) { hostOnly(); }
+            else if (PlayerEnt *me = LocalEnt()) {
+                if (arg == "rpg") {
+                    me->rockets = std::min(99, me->rockets + kRpgRocketsOnPickup);
+                    hasRpg = true;
+                    localRockets = me->rockets;
+                    SwitchWeapon(WeaponId::Rpg);
+                    AddConsoleLine("RPG + " + std::to_string(kRpgRocketsOnPickup) +
+                                       " rockets (total " + std::to_string(me->rockets) + ").", 1);
+                } else if (arg == "ammo") {
+                    weaponAmmo[static_cast<size_t>(WeaponId::M4)] = WeaponDefOf(WeaponId::M4).magSize;
+                    weaponAmmo[static_cast<size_t>(WeaponId::Pistol)] =
+                        WeaponDefOf(WeaponId::Pistol).magSize;
+                    me->rockets = std::min(99, me->rockets + 3);
+                    localRockets = me->rockets;
+                    if (me->rockets > 0) hasRpg = true;
+                    reloadTimer = 0.0f;
+                    if (!offline)
+                        transport->Broadcast(MakeWeaponSync(
+                            localId, static_cast<uint8_t>(me->weapon),
+                            static_cast<uint8_t>(std::min(me->rockets, 255))));
+                    AddConsoleLine("Ammo refilled.", 1);
+                } else {
+                    AddConsoleLine("Usage: give rpg | give ammo", 2);
+                }
+            } else AddConsoleLine("No local player yet.", 3);
+        } else if (cmd == "heal") {
+            if (!isHost) { hostOnly(); }
+            else if (PlayerEnt *me = LocalEnt()) {
+                if (!me->alive) {
+                    hostRespawnEnt(localId, PickSpawnFor(localId));
+                    AddConsoleLine("Respawned.", 1);
+                } else {
+                    me->health = 100;
+                    if (!offline) BroadcastHealthSync(*me);
+                    AddConsoleLine("Healed to full.", 1);
+                }
+            } else AddConsoleLine("No local player yet.", 3);
+        } else if (cmd == "kill") {
+            if (!isHost) { hostOnly(); }
+            else if (PlayerEnt *me = LocalEnt()) {
+                if (me->god) AddConsoleLine("God mode blocks suicide - turn god off first.", 2);
+                else {
+                    applyDamageHost(me, localId, 100000, 0);
+                    AddConsoleLine("RIP.", 2);
+                }
+            } else AddConsoleLine("No local player yet.", 3);
+        } else if (cmd == "addbot") {
+            if (!isHost) { hostOnly(); }
+            else {
+                int n = 1;
+                if (!arg.empty()) {
+                    int v = std::atoi(arg.c_str());
+                    if (v >= 1) n = v;
+                }
+                n = std::min(n, 8);
+                int added = 0;
+                while (added < n && ents.size() < kMaxPlayers) {
+                    uint32_t slot = 0;
+                    while (EntOf(900u + slot)) slot++;
+                    CreateBot(static_cast<int>(slot));
+                    added++;
+                    if (!offline) {
+                        if (PlayerEnt *b = EntOf(900u + slot)) BroadcastHealthSync(*b);
+                    }
+                }
+                if (added > 0 && !offline)
+                    transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+                AddConsoleLine("Added " + std::to_string(added) + " bot(s). Players: " +
+                                   std::to_string(ents.size()) + "/" +
+                                   std::to_string(kMaxPlayers) + ".",
+                               added > 0 ? 1 : 2);
+            }
+        } else if (cmd == "map") {
+            AddConsoleLine("Only one map: BLOCKYARD (64x64 m).");
+        } else if (cmd == "version") {
+            AddConsoleLine("BLOCKYARD 3D - protocol v" + std::to_string(kProtocolVersion) +
+                           ", backend " + transport->BackendName() +
+                           (isHost ? ", host" : ", client") + (offline ? " (offline)" : ""));
+        } else {
+            AddConsoleLine("Unknown command '" + cmd + "'. Type 'help'.", 3);
+        }
+    };
+
     // ---- CLI convenience starts ---------------------------------------------------
     if (cli.offline) {
         StartOffline(settings.bots);
@@ -1702,8 +1892,63 @@ void main()
         PlayerEnt *localEnt = LocalEnt();
         bool localAlive = localEnt ? (localEnt->alive && localEnt->health > 0) : false;
 
+        // ---- Developer console toggle + typing ----
+        if (!chatting && (state == AppState::InGame || state == AppState::Paused)) {
+            bool justToggled = false;
+            if (IsKeyPressed(KEY_GRAVE)) {
+                SetConsoleOpen(!consoleOpen);
+                justToggled = true;
+            }
+            if (consoleOpen && !justToggled) {
+                int c = GetCharPressed();
+                while (c > 0) {
+                    if (c >= 32 && c < 127 && consoleLen < 120) {
+                        consoleBuf[consoleLen++] = static_cast<char>(c);
+                        consoleBuf[consoleLen] = '\0';
+                    }
+                    c = GetCharPressed();
+                }
+                if (IsKeyPressed(KEY_BACKSPACE) && consoleLen > 0) consoleBuf[--consoleLen] = '\0';
+                auto loadHistory = [&](int idx) {
+                    const std::string &h = consoleHistory[static_cast<size_t>(idx)];
+                    std::strncpy(consoleBuf, h.c_str(), sizeof(consoleBuf) - 1);
+                    consoleBuf[sizeof(consoleBuf) - 1] = '\0';
+                    consoleLen = static_cast<int>(std::strlen(consoleBuf));
+                };
+                if (IsKeyPressed(KEY_UP) && !consoleHistory.empty()) {
+                    if (consoleHistoryIdx < 0)
+                        consoleHistoryIdx = static_cast<int>(consoleHistory.size()) - 1;
+                    else if (consoleHistoryIdx > 0)
+                        consoleHistoryIdx--;
+                    loadHistory(consoleHistoryIdx);
+                }
+                if (IsKeyPressed(KEY_DOWN) && consoleHistoryIdx >= 0) {
+                    consoleHistoryIdx++;
+                    if (consoleHistoryIdx >= static_cast<int>(consoleHistory.size())) {
+                        consoleHistoryIdx = static_cast<int>(consoleHistory.size());
+                        consoleLen = 0;
+                        consoleBuf[0] = '\0';
+                    } else {
+                        loadHistory(consoleHistoryIdx);
+                    }
+                }
+                if (IsKeyPressed(KEY_ENTER)) {
+                    std::string cmdLine = consoleBuf;
+                    if (!cmdLine.empty() &&
+                        (consoleHistory.empty() || consoleHistory.back() != cmdLine))
+                        consoleHistory.push_back(cmdLine);
+                    consoleHistoryIdx = static_cast<int>(consoleHistory.size());
+                    ExecConsole(cmdLine);
+                    consoleLen = 0;
+                    consoleBuf[0] = '\0';
+                }
+            }
+        }
+
         // ---- Pause toggling ----
-        if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && !chatting) {
+        if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && consoleOpen) {
+            SetConsoleOpen(false); // Esc closes the console first, not pause
+        } else if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && !chatting) {
             state = AppState::Paused;
             EnableCursor();
         } else if (state == AppState::Paused && IsKeyPressed(KEY_ESCAPE)) {
@@ -1808,18 +2053,25 @@ void main()
         // ---- Local player simulation ----
         if (state == AppState::InGame) {
             // Mouse look.
-            if (IsCursorHidden()) {
+            if (IsCursorHidden() && !consoleOpen) {
                 Vector2 md = GetMouseDelta();
                 localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens);
                 localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens,
                                          -1.45f, 1.45f);
             }
 
-            // Chat input.
-            if (!chatting && IsKeyPressed(KEY_T) && localAlive) {
-                chatting = true;
-                chatLen = 0;
-                chatBuf[0] = '\0';
+            // Chat input (real players only: disabled offline, bots never chat).
+            if (!chatting && !consoleOpen && IsKeyPressed(KEY_T) && localAlive) {
+                if (offline) {
+                    if (now - offlineChatToastAt > 2.0) {
+                        offlineChatToastAt = now;
+                        AddToast("Chat is for online matches - you are offline.", 0);
+                    }
+                } else {
+                    chatting = true;
+                    chatLen = 0;
+                    chatBuf[0] = '\0';
+                }
             }
             if (chatting) {
                 int c = GetCharPressed();
@@ -1850,7 +2102,7 @@ void main()
             }
 
             MoveInput input;
-            if (!chatting && localAlive) {
+            if (!chatting && !consoleOpen && localAlive) {
                 Vec3 fwd{std::sin(localBody.yaw), 0.0f, -std::cos(localBody.yaw)};
                 Vec3 right = RightFromYaw(localBody.yaw);
                 Vec3 wish{0, 0, 0};
@@ -1880,7 +2132,7 @@ void main()
                     reloadTimer = 0.0f;
                 }
             }
-            if (localAlive && !chatting) {
+            if (localAlive && !chatting && !consoleOpen) {
                 if (IsKeyPressed(KEY_ONE)) SwitchWeapon(WeaponId::M4);
                 else if (IsKeyPressed(KEY_TWO)) SwitchWeapon(WeaponId::Pistol);
                 else if (IsKeyPressed(KEY_THREE)) SwitchWeapon(WeaponId::Katana);
@@ -1900,12 +2152,12 @@ void main()
             {
                 const WeaponDef &def = CurDef();
                 if (IsKeyPressed(KEY_R) && reloadTimer <= 0.0f && def.magSize > 0 &&
-                    CurAmmo() < def.magSize && localAlive && !chatting) {
+                    CurAmmo() < def.magSize && localAlive && !chatting && !consoleOpen) {
                     reloadTimer = def.reloadTime;
                     if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
                 }
                 bool firing = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden() &&
-                              localAlive && !chatting && reloadTimer <= 0.0f;
+                              localAlive && !chatting && !consoleOpen && reloadTimer <= 0.0f;
                 if (firing && fireCooldown <= 0.0f) {
                     if (localWeapon == WeaponId::Rpg) {
                         if (localRockets > 0) {
@@ -2489,13 +2741,17 @@ void main()
                 } else {
                     char ammoBuf[32];
                     std::snprintf(ammoBuf, sizeof(ammoBuf), "%d", CurAmmo());
-                    int aw = MeasureText(ammoBuf, 38);
-                    DrawText(ammoBuf, static_cast<int>(bx + bw - 24 - aw), static_cast<int>(by + 6), 38,
-                             Color{245, 248, 252, 255});
                     char magBuf[16];
                     std::snprintf(magBuf, sizeof(magBuf), "/ %d", def.magSize);
-                    DrawText(magBuf, static_cast<int>(bx + bw - 24 - aw) + aw + 4,
-                             static_cast<int>(by + 20), 20, Color{170, 185, 205, 255});
+                    int aw = MeasureText(ammoBuf, 38);
+                    int mw = MeasureText(magBuf, 20);
+                    // Right-align "ammo / mag" as one unit so it stays inside
+                    // the box (it used to spill past the right edge/screen).
+                    int startX = static_cast<int>(bx + bw - 24) - aw - 6 - mw;
+                    DrawText(ammoBuf, startX, static_cast<int>(by + 6), 38,
+                             Color{245, 248, 252, 255});
+                    DrawText(magBuf, startX + aw + 6, static_cast<int>(by + 20), 20,
+                             Color{170, 185, 205, 255});
                     DrawText(def.name, static_cast<int>(bx + 14), static_cast<int>(by + 12), 20,
                              Color{240, 200, 90, 255});
                     if (reloadTimer > 0.0f && def.reloadTime > 0.0f) {
@@ -2727,6 +2983,47 @@ void main()
             } else if (pa.quit) {
                 wantQuit = true;
             }
+        }
+
+        // ---- Developer console (top-centre) ----
+        if (consoleOpen && (state == AppState::InGame || state == AppState::Paused)) {
+            float pw = std::min(680.0f, sw - 40.0f);
+            float ph = 238.0f;
+            float bx = (sw - pw) * 0.5f, byy = 52.0f;
+            DrawRectangle(static_cast<int>(bx), static_cast<int>(byy), static_cast<int>(pw),
+                          static_cast<int>(ph), Color{10, 12, 16, 232});
+            DrawRectangleLines(static_cast<int>(bx), static_cast<int>(byy), static_cast<int>(pw),
+                               static_cast<int>(ph), Color{120, 135, 160, 210});
+            DrawText("BLOCKYARD CONSOLE - type 'help' (` or Esc closes)",
+                     static_cast<int>(bx + 12), static_cast<int>(byy + 8), 15,
+                     Color{150, 170, 200, 255});
+            DrawRectangle(static_cast<int>(bx + 8), static_cast<int>(byy + 30),
+                          static_cast<int>(pw - 16), 1, Color{90, 100, 120, 180});
+            auto clipLine = [&](std::string s) {
+                while (!s.empty() && MeasureText(s.c_str(), 15) > pw - 24.0f) s.erase(s.begin());
+                return s;
+            };
+            int show = std::min(static_cast<int>(consoleLog.size()), 9);
+            float ly = byy + 38.0f;
+            for (int i = static_cast<int>(consoleLog.size()) - show;
+                 i < static_cast<int>(consoleLog.size()); i++) {
+                const ConsoleLine &cl = consoleLog[static_cast<size_t>(i)];
+                Color col = cl.kind == 3 ? Color{245, 110, 100, 255}
+                            : cl.kind == 2 ? Color{245, 190, 70, 255}
+                            : cl.kind == 1 ? Color{120, 230, 150, 255}
+                                           : Color{200, 210, 225, 255};
+                DrawText(clipLine(cl.text).c_str(), static_cast<int>(bx + 12),
+                         static_cast<int>(ly), 15, col);
+                ly += 19.0f;
+            }
+            float iy = byy + ph - 34.0f;
+            DrawRectangle(static_cast<int>(bx + 6), static_cast<int>(iy - 4),
+                          static_cast<int>(pw - 12), 28, Color{22, 26, 34, 255});
+            std::string prompt = "> ";
+            prompt += consoleBuf;
+            if (static_cast<int>(now * 2.0) % 2 == 0) prompt += "_";
+            DrawText(clipLine(prompt).c_str(), static_cast<int>(bx + 12),
+                     static_cast<int>(iy + 3), 18, Color{240, 244, 250, 255});
         }
 
         // ---- Toast notifications (top-centre, drawn in every state) ----

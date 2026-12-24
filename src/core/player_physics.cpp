@@ -45,6 +45,34 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
     if (dt <= 0.0f) return;
     dt = std::min(dt, 0.05f);
 
+    // Cheat noclip: fly freely in the wish direction (jump = up, crouch =
+    // down), ignoring all collision. Bounds are kept generous so you can
+    // leave the arena to look around, but not get lost in infinity.
+    if (body.noclip) {
+        Vec3 wish = input.wishDir;
+        wish.y = 0.0f;
+        float wl = Length(wish);
+        if (wl > 1.0f) wish = wish / wl;
+        float sp = kWalkSpeed * 2.2f * input.speedMul;
+        Vec3 target = wish * sp;
+        if (input.jump) target.y += sp * 0.85f;
+        if (input.crouch) target.y -= sp * 0.85f;
+        float blend = 1.0f - std::exp(-10.0f * dt);
+        body.vel.x = LerpF(body.vel.x, target.x, blend);
+        body.vel.y = LerpF(body.vel.y, target.y, blend);
+        body.vel.z = LerpF(body.vel.z, target.z, blend);
+        body.pos += body.vel * dt;
+        float lim = map.halfSize + 12.0f;
+        body.pos.x = ClampF(body.pos.x, -lim, lim);
+        body.pos.z = ClampF(body.pos.z, -lim, lim);
+        body.pos.y = ClampF(body.pos.y, -2.0f, 60.0f);
+        body.grounded = false;
+        body.crouch = input.crouch;
+        float hs = std::sqrt(body.vel.x * body.vel.x + body.vel.z * body.vel.z);
+        body.walkPhase += dt * hs * 1.6f;
+        return;
+    }
+
     body.crouch = input.crouch;
     const float height = body.Height();
 

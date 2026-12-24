@@ -431,10 +431,43 @@ static void TestBotVision() {
     CHECK_NEAR(CosHalfFov(0.0f), 1.0f, 1e-6f);
 }
 
+static void TestNoclip() {
+    GameMap map = BuildBlockyardMap();
+    // Noclip flies through the perimeter wall and vertically.
+    {
+        PlayerBody b;
+        b.pos = {0, 0, -28};
+        b.noclip = true;
+        MoveInput in;
+        in.wishDir = {0, 0, -1};
+        StepSeconds(b, in, 1.0f, map);
+        CHECK(b.pos.z < -33.0f); // through the north wall (inner face z=-31.25)
+        CHECK(!b.grounded);
+        in.wishDir = {0, 0, 0};
+        in.jump = true;
+        StepSeconds(b, in, 0.7f, map);
+        CHECK(b.pos.y > 3.0f);
+        in.jump = false;
+        in.crouch = true;
+        StepSeconds(b, in, 0.7f, map);
+        CHECK(b.pos.y < 2.0f);
+    }
+    // Contrast: without noclip the same move is stopped by the wall.
+    {
+        PlayerBody b;
+        b.pos = {0, 0, -28};
+        MoveInput in;
+        in.wishDir = {0, 0, -1};
+        StepSeconds(b, in, 1.0f, map);
+        CHECK(b.pos.z > -31.3f);
+    }
+}
+
 int main() {
     TestMath();
     TestMap();
     TestPhysics();
+    TestNoclip();
     TestBhop();
     TestWeapons();
     TestBotVision();

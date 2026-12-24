@@ -37,7 +37,7 @@ void DrawControlsHint(float x, float y) {
         "WASD move      Mouse look     LMB fire",
         "1/2/3/4 weapons  Wheel switch  R reload",
         "Shift sprint   Ctrl crouch    Hold Space: bhop",
-        "T chat         Tab scores     Esc pause",
+        "` console      T chat         Tab scores     Esc pause",
     };
     float yy = y;
     for (const char *line : lines) {
