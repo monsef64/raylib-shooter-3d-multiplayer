@@ -53,6 +53,19 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      # On failure, rebuild (incremental: only failed files recompile) and
+      # surface the compiler/linker errors as annotations + log tail.
+      - name: Report build errors
+        if: failure()
+        shell: bash
+        run: |
+          cmake --build build --config Release --parallel > build-retry.log 2>&1 || true
+          grep -aE "error|Error" build-retry.log | head -n 20 | while IFS= read -r line; do
+            echo "::error title=Build error::$line"
+          done || true
+          echo "--- tail of build log ---"
+          tail -n 40 build-retry.log || true
+
       - name: Run core tests
         run: ctest --test-dir build -C Release --output-on-failure
 
