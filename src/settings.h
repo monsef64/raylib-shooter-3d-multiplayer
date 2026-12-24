@@ -11,6 +11,7 @@ struct Settings {
     std::string playerName;   // empty = use Steam persona / generated name
     int bots = 3;             // bots added by a host (0..5)
     bool showMinimap = true;
+    bool realisticGraphics = false; // enhanced textures/sky/fog (off by default)
 
     bool Load(const std::string &path = "save.cfg");
     bool Save(const std::string &path = "save.cfg") const;

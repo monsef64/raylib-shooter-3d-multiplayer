@@ -271,6 +271,32 @@ static void TestAudio() {
     CHECK(RmsLevel(shot) > 0.05);            // loud gunshot body, not silence
     CHECK(std::abs(shot.samples.back()) < 0.05f); // faded tail
 
+    // M4 variants: muzzle shot + bolt-cycle clicks in the between-shots
+    // window (~75-110 ms), variants audibly distinct.
+    for (int v = 0; v < 3; v++) {
+        PcmSfx m4 = GenerateM4Shot(v);
+        CHECK(!m4.Empty() && m4.sampleRate == 44100);
+        CHECK_NEAR(m4.Duration(), 0.26f, 0.01f);
+        CHECK(PeakAbs(m4) > 0.8f);
+        float cyc = 0.0f;
+        int a = static_cast<int>(0.075f * 44100);
+        int b = static_cast<int>(0.11f * 44100);
+        for (int i = a; i < b && i < static_cast<int>(m4.samples.size()); i++)
+            cyc = std::max(cyc, std::abs(m4.samples[static_cast<size_t>(i)]));
+        CHECK(cyc > 0.05f);
+    }
+    CHECK(std::abs(GenerateM4Shot(0).samples[4000] - GenerateM4Shot(1).samples[4000]) > 1e-6f);
+
+    // Footsteps: alternating feet, short audible thuds.
+    {
+        PcmSfx stepL = GenerateFootstep(true);
+        PcmSfx stepR = GenerateFootstep(false);
+        CHECK(PeakAbs(stepL) > 0.5f && PeakAbs(stepR) > 0.5f);
+        CHECK(stepL.Duration() > 0.1f && stepL.Duration() < 0.25f);
+        CHECK(RmsLevel(stepL) > 0.02 && RmsLevel(stepR) > 0.02);
+        CHECK(std::abs(stepL.samples[1000] - stepR.samples[1000]) > 1e-6f);
+    }
+
     PcmSfx hit = GenerateHitTick();
     CHECK(PeakAbs(hit) > 0.6f && hit.Duration() < 0.15f);
     PcmSfx kill = GenerateKillConfirm();
@@ -319,6 +345,7 @@ static void TestSettings() {
     s.playerName = "tester";
     s.bots = 4;
     s.showMinimap = false;
+    s.realisticGraphics = true;
     CHECK(s.Save(path));
     Settings loaded;
     CHECK(loaded.Load(path));
@@ -327,6 +354,8 @@ static void TestSettings() {
     CHECK(loaded.playerName == "tester");
     CHECK(loaded.bots == 4);
     CHECK(!loaded.showMinimap);
+    CHECK(loaded.realisticGraphics);
+    CHECK(!Settings().realisticGraphics); // off by default
     std::remove(path);
 
     // Out-of-range values are clamped on load.

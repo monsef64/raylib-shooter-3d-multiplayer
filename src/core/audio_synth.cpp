@@ -95,6 +95,94 @@ PcmSfx GenerateShot() {
     return sfx;
 }
 
+// M4 shot with the mechanical action cycle layered between shots, Squad-style:
+// muzzle crack/thump, then bolt-carrier rear clack (~30 ms), buffer-spring
+// shing (~55 ms), bolt-forward chamber clack (~88 ms) and a casing tink
+// (~104 ms) -- so in full-auto the next crack lands right after the action
+// sounds of the previous round. Three variants cycle to avoid repetition.
+PcmSfx GenerateM4Shot(int variant) {
+    const int v = ((variant % 3) + 3) % 3;
+    PcmSfx sfx = MakeSilent(0.26f);
+    Rng rng(0x4D4152u + static_cast<uint32_t>(v) * 0x9E37u);
+    const float rearT = 0.030f + 0.004f * static_cast<float>(v);
+    const float springT = 0.053f + 0.003f * static_cast<float>((v + 1) % 3);
+    const float chamberT = 0.084f + 0.004f * static_cast<float>((v + 2) % 3);
+    const float ejectT = 0.100f + 0.003f * static_cast<float>(v);
+    const float rearAmp = 0.42f + 0.08f * static_cast<float>(v);
+    const float chamberAmp = 0.55f + 0.07f * static_cast<float>((v + 1) % 3);
+    float lp = 0.0f;
+    float prevWhite = 0.0f;
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float w = rng.White();
+        lp += 0.24f * (w - lp);
+        float hp = w - prevWhite * 0.96f;
+        prevWhite = w;
+
+        float crackEnv = (t < 0.0035f) ? (1.0f - t / 0.0035f) : 0.0f;
+        float crack = hp * crackEnv * crackEnv * 1.6f;
+        float body = lp * std::exp(-t * 15.0f) * 1.45f;
+        float freq = 42.0f + 105.0f * std::exp(-t * 30.0f);
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float thump = std::sin(phase) * std::exp(-t * 16.0f) * 0.8f;
+
+        auto burst = [&](float start, float dur, float amp, float toneFreq, float decay) -> float {
+            float dt = t - start;
+            if (dt < 0.0f || dt > dur) return 0.0f;
+            float env = std::exp(-dt * decay);
+            return (w * 0.75f + std::sin(dt * 2.0f * 3.14159265f * toneFreq) * 0.55f) * amp * env;
+        };
+        float action = burst(rearT, 0.020f, rearAmp, 1750.0f, 150.0f) *
+                       (1.0f + 0.05f * static_cast<float>(v)) +
+                       burst(chamberT, 0.022f, chamberAmp, 950.0f, 120.0f) +
+                       burst(ejectT, 0.025f, 0.26f, 4100.0f, 220.0f);
+        // Buffer-spring "shing": short descending metallic sweep.
+        float sdt = t - springT;
+        if (sdt >= 0.0f && sdt < 0.035f) {
+            float ph = sdt / 0.035f;
+            float sfreq = 3000.0f - 900.0f * ph;
+            float senv = std::sin(3.14159265f * ph);
+            action += (std::sin(sdt * 2.0f * 3.14159265f * sfreq) * 0.055f + w * 0.025f) * senv;
+        }
+        sfx.samples[i] = crack + body + thump + action;
+    }
+    Normalize(sfx, 0.95f);
+    FadeOut(sfx, 0.05f);
+    return sfx;
+}
+
+// Boot footstep: heel thump (pitched sine drop + lowpassed noise), a short
+// sole scrape, and a toe tap near the end. Left/right seeds differ so strides
+// alternate subtly.
+PcmSfx GenerateFootstep(bool leftFoot) {
+    PcmSfx sfx = MakeSilent(0.17f);
+    Rng rng(leftFoot ? 0x57E1u : 0xF007u);
+    const float lpAlpha = leftFoot ? 0.16f : 0.13f;
+    const float thumpStart = leftFoot ? 118.0f : 104.0f;
+    float lp = 0.0f;
+    float mid = 0.0f;
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float w = rng.White();
+        lp += lpAlpha * (w - lp);
+        mid += 0.55f * (w - mid);
+        float freq = 48.0f + thumpStart * std::exp(-t * 26.0f);
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float heelEnv = std::exp(-t * 34.0f);
+        float thump = std::sin(phase) * heelEnv * 0.85f;
+        float scrapeEnv = (t < 0.015f) ? (t / 0.015f) : std::exp(-(t - 0.015f) * 20.0f);
+        float scrape = (t < 0.13f) ? (mid - lp) * scrapeEnv * 0.35f : 0.0f;
+        float toe = 0.0f;
+        if (t > 0.105f && t < 0.118f) toe = w * 0.25f * (1.0f - (t - 0.105f) / 0.013f);
+        sfx.samples[i] = thump + scrape + toe + lp * heelEnv * 0.25f;
+    }
+    Normalize(sfx, 0.78f);
+    FadeOut(sfx, 0.03f);
+    return sfx;
+}
+
 PcmSfx GenerateHitTick() {
     PcmSfx sfx = MakeSilent(0.07f);
     for (size_t i = 0; i < sfx.samples.size(); i++) {
