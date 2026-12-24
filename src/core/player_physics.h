@@ -26,6 +26,7 @@ struct PlayerBody {
     float pitch = 0.0f;
     bool grounded = false;
     bool crouch = false;
+    bool noclip = false; // console cheat: fly through the world, no collision
     float walkPhase = 0.0f;   // for leg swing animation (render layer)
 
     float Height() const { return crouch ? kCrouchHeight : kPlayerHeight; }

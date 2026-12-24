@@ -46,6 +46,13 @@ offline mode with bots so it is always immediately playable.
   killfeed, chat, scoreboard (Tab), compass, minimap, damage vignette and respawn timer.
 - **Toast notifications** — top-centre popups for connection problems, timeouts,
   RPG pickups/respawns and other info/warning/error events (colour-coded, auto-fading).
+- **Developer console** — press `` ` `` in game for a cheat console (`help` lists
+  commands): `noclip` fly mode, `god`, `notarget`, `give rpg`/`give ammo`, `heal`,
+  `kill`, `addbot`. Host-authoritative cheats require host/offline; `noclip` is local.
+  Up/Down arrows recall command history.
+- **Chat for real players only** — `T` chats with other humans; bots never send or
+  receive chat, join/leave spam stays in the killfeed, and offline mode explains
+  chat is disabled instead of opening a dead input box.
 - **Steamworks multiplayer (AppID 480 / Spacewar)**
   - `SteamAPI_InitEx` with `steam_appid.txt` (480) copied next to the executable.
   - **Host:** creates a *public Steam lobby* (`CreateLobby`) with metadata
@@ -78,9 +85,10 @@ offline mode with bots so it is always immediately playable.
 | `Space` | Jump (hold + strafe to bunny-hop) |
 | `1` `2` `3` `4` / wheel | Switch weapon: M4 / pistol / katana / RPG |
 | `Ctrl` / `C` | Crouch |
-| `T` | Chat |
+| `T` | Chat (online, real players only) |
 | `Tab` (hold) | Scoreboard |
 | `Esc` | Pause / menu |
+| `` ` `` (backtick) | Developer console — type `help` for cheats |
 
 CLI helpers: `./blockyard3d --offline [--bots N]`, `--host`, `--connect 192.168.1.5[:7777]`,
 `--name <name>`.
