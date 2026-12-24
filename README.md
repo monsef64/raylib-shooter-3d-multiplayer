@@ -27,6 +27,17 @@ offline mode with bots so it is always immediately playable.
 - **Directional shadows** — real-time PCF shadow mapping (custom shader on the
   raylib shadowmap technique) so blocks, players and rockets cast shadows; falls
   back to flat lighting + blob shadows on GPUs where shaders fail.
+- **Realistic graphics mode (off by default)** — enable in Settings (or the
+  pause menu) for procedurally generated detail textures on the ground, walls,
+  crates and concrete, a gradient sky dome with sun and drifting clouds,
+  distance fog, softer 5×5 PCF shadows, tactical character details
+  (vest/backpack/helmet/boots) and a warm vignette grade. Applies instantly;
+  the classic flat look stays one checkbox away.
+- **Footsteps** — your own boots thud left/right in time with your stride
+  (quieter when crouched, pitch varies by surface: wood vs concrete). Other
+  players' and bots' footsteps are positional, panned and deliberately very
+  quiet (~16 m range). Bots also *hear* you: a sprinting player within ~12 m
+  makes nearby bots investigate the noise — crouch to stay silent.
 - **Bot vision cones** — bots only target enemies inside their 130° field of
   view (plus a point-blank proximity sense) with line of sight, and hunt your
   last seen position briefly. Sneak up behind them safely.
@@ -36,7 +47,10 @@ offline mode with bots so it is always immediately playable.
 - **Generated shooting sound** — the gunshot (and hit/kill/reload/empty/spawn/pistol/
   katana/rocket/explosion/pickup cues)
   is synthesised sample-by-sample: high-frequency crack + low-passed noise body +
-  pitch-dropping thump + mechanism click. WAVs are generated into `assets/sfx/` with
+  pitch-dropping thump + mechanism click. The **M4** gets a Squad-style action
+  sequence between shots — muzzle crack, bolt-carrier rear clack, buffer-spring
+  shing, chamber clack and casing tink — in three cycling variants, and the
+  pistol has its own shorter crack. WAVs are generated into `assets/sfx/` with
   `tools/gen_sounds.py`; at runtime the game loads those files if present and falls
   back to in-memory synthesis (`src/core/audio_synth.*`) otherwise — no audio assets
   are ever required.
@@ -174,9 +188,9 @@ src/settings.*                save.cfg persistence (sensitivity/volume/name/bots
 src/net/transport.h           ITransport abstraction (host/client/discovery)
 src/net/transport_steam.*     Steamworks: matchmaking lobbies + NetworkingSockets P2P
 src/net/transport_lan.*       Fallback UDP transport + broadcast discovery
-tests/core_tests.cpp          Headless tests for the core (109 checks)
+tests/core_tests.cpp          Headless tests for the core (185 checks)
 tools/gen_sounds.py           Generates assets/sfx/*.wav
-assets/sfx/*.wav              Generated gunshot/hit/kill/reload/empty/spawn/pistol/katana/rocket/explosion/pickup sounds
+assets/sfx/*.wav              Generated gunshot/M4-cycle/footsteps/hit/kill/reload/empty/spawn/pistol/katana/rocket/explosion/pickup sounds
 third_party/raygui/           Vendored raygui 5.0 (MIT)
 ```
 

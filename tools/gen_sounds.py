@@ -79,6 +79,76 @@ def gen_shot():
     return fade_out(normalize(out, 0.92), 0.04)
 
 
+def gen_m4(variant):
+    v = variant % 3
+    rng = random.Random(0x4D4152 + v * 0x9E37)
+    out = silence(0.26)
+    rear_t = 0.030 + 0.004 * v
+    spring_t = 0.053 + 0.003 * ((v + 1) % 3)
+    chamber_t = 0.084 + 0.004 * ((v + 2) % 3)
+    eject_t = 0.100 + 0.003 * v
+    rear_amp = 0.42 + 0.08 * v
+    chamber_amp = 0.55 + 0.07 * ((v + 1) % 3)
+    lp = 0.0
+    prev_white = 0.0
+    phase = 0.0
+
+    def burst(t, w, start, dur, amp, tone, decay):
+        dt = t - start
+        if dt < 0.0 or dt > dur:
+            return 0.0
+        return (w * 0.75 + math.sin(dt * 2.0 * math.pi * tone) * 0.55) * amp * math.exp(-dt * decay)
+
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        lp += 0.24 * (w - lp)
+        hp = w - prev_white * 0.96
+        prev_white = w
+        crack_env = (1.0 - t / 0.0035) if t < 0.0035 else 0.0
+        crack = hp * crack_env * crack_env * 1.6
+        body = lp * math.exp(-t * 15.0) * 1.45
+        freq = 42.0 + 105.0 * math.exp(-t * 30.0)
+        phase += freq * 2.0 * math.pi / SR
+        thump = math.sin(phase) * math.exp(-t * 16.0) * 0.8
+        action = (
+            burst(t, w, rear_t, 0.020, rear_amp, 1750.0, 150.0) * (1.0 + 0.05 * v)
+            + burst(t, w, chamber_t, 0.022, chamber_amp, 950.0, 120.0)
+            + burst(t, w, eject_t, 0.025, 0.26, 4100.0, 220.0)
+        )
+        sdt = t - spring_t
+        if 0.0 <= sdt < 0.035:
+            ph = sdt / 0.035
+            sfreq = 3000.0 - 900.0 * ph
+            action += (math.sin(sdt * 2.0 * math.pi * sfreq) * 0.055 + w * 0.025) * math.sin(math.pi * ph)
+        out[i] = crack + body + thump + action
+    return fade_out(normalize(out, 0.95), 0.05)
+
+
+def gen_step(left):
+    rng = random.Random(0x57E1 if left else 0xF007)
+    out = silence(0.17)
+    lp_alpha = 0.16 if left else 0.13
+    thump_start = 118.0 if left else 104.0
+    lp = 0.0
+    mid = 0.0
+    phase = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        lp += lp_alpha * (w - lp)
+        mid += 0.55 * (w - mid)
+        freq = 48.0 + thump_start * math.exp(-t * 26.0)
+        phase += freq * 2.0 * math.pi / SR
+        heel_env = math.exp(-t * 34.0)
+        thump = math.sin(phase) * heel_env * 0.85
+        scrape_env = (t / 0.015) if t < 0.015 else math.exp(-(t - 0.015) * 20.0)
+        scrape = (mid - lp) * scrape_env * 0.35 if t < 0.13 else 0.0
+        toe = w * 0.25 * (1.0 - (t - 0.105) / 0.013) if 0.105 < t < 0.118 else 0.0
+        out[i] = thump + scrape + toe + lp * heel_env * 0.25
+    return fade_out(normalize(out, 0.78), 0.03)
+
+
 def gen_hit():
     out = silence(0.07)
     for i in range(len(out)):
@@ -242,6 +312,11 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     sounds = {
         "shoot.wav": gen_shot(),
+        "m4_1.wav": gen_m4(0),
+        "m4_2.wav": gen_m4(1),
+        "m4_3.wav": gen_m4(2),
+        "step_left.wav": gen_step(True),
+        "step_right.wav": gen_step(False),
         "hit.wav": gen_hit(),
         "kill.wav": gen_kill(),
         "reload.wav": gen_reload(),

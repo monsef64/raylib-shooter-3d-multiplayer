@@ -31,6 +31,7 @@ bool Settings::Load(const std::string &path) {
             else if (key == "player_name") playerName = val;
             else if (key == "bots") bots = std::stoi(val);
             else if (key == "show_minimap") showMinimap = (val == "1" || val == "true");
+            else if (key == "realistic_graphics") realisticGraphics = (val == "1" || val == "true");
         } catch (...) {
             // Corrupt value: keep the default.
         }
@@ -50,6 +51,7 @@ bool Settings::Save(const std::string &path) const {
     out << "player_name=" << playerName << "\n";
     out << "bots=" << bots << "\n";
     out << "show_minimap=" << (showMinimap ? 1 : 0) << "\n";
+    out << "realistic_graphics=" << (realisticGraphics ? 1 : 0) << "\n";
     return true;
 }
 

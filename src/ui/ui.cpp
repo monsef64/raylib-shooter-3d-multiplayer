@@ -71,6 +71,12 @@ bool DrawCommonSettings(float x, float y, float w, Settings &settings) {
     GuiCheckBox({x, y + 148, 20, 20}, "Show minimap", &settings.showMinimap);
     if (settings.showMinimap != mmBefore) changed = true;
 
+    bool rgBefore = settings.realisticGraphics;
+    GuiCheckBox({x, y + 174, 20, 20}, "Realistic graphics", &settings.realisticGraphics);
+    if (settings.realisticGraphics != rgBefore) changed = true;
+    DrawText("Textures, sky, fog and softer shadows (takes effect instantly)", static_cast<int>(x),
+             static_cast<int>(y + 198), 14, Color{150, 160, 178, 255});
+
     return changed;
 }
 
@@ -255,21 +261,21 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
             GuiLabel({x, y, w, 24}, "Servers are discovered through Steam lobbies (AppID 480).");
         }
     } else if (state.screen == MenuScreen::Settings) {
-        Rectangle panel = CenteredPanel(kPanelW, 400);
+        Rectangle panel = CenteredPanel(kPanelW, 440);
         GuiPanel(panel, "SETTINGS");
         float x = panel.x + 28;
         float w = panel.width - 56;
         float y = panel.y + 52;
         if (DrawCommonSettings(x, y, w, settings)) actions.settingsChanged = true;
         // Player name override (used instead of Steam persona when set).
-        GuiLabel({x, y + 186, w, 24}, "Player name (blank = Steam persona)");
+        GuiLabel({x, y + 226, w, 24}, "Player name (blank = Steam persona)");
         static char nameBuf[48] = {};
         static bool nameInit = false;
         if (!nameInit) {
             std::strncpy(nameBuf, settings.playerName.c_str(), sizeof(nameBuf) - 1);
             nameInit = true;
         }
-        DrawTextField(state, {x, y + 212, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
+        DrawTextField(state, {x, y + 252, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
         if (std::strcmp(nameBuf, settings.playerName.c_str()) != 0) {
             settings.playerName = nameBuf;
             actions.settingsChanged = true;

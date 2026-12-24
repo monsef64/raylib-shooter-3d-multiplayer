@@ -21,6 +21,8 @@ struct PcmSfx {
 };
 
 PcmSfx GenerateShot();        // layered gunshot: crack + noise body + thump
+PcmSfx GenerateM4Shot(int variant); // M4 shot + bolt-cycle sequence between shots (3 variants)
+PcmSfx GenerateFootstep(bool leftFoot); // boot heel thump + sole scrape + toe tap
 PcmSfx GenerateHitTick();     // short confirmation blip when you land a hit
 PcmSfx GenerateKillConfirm(); // two-tone chime on a kill
 PcmSfx GenerateReload();      // mag out / mag in / charging-handle clicks

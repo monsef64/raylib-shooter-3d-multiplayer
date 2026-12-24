@@ -138,9 +138,175 @@ void UnloadShadowmapRT(RenderTexture2D target) {
     if (target.id > 0) rlUnloadFramebuffer(target.id);
 }
 
+// ---- Realistic graphics assets (procedural, generated at startup) -------------
+// Grayscale detail maps: the renderer tints them with each surface's base
+// colour, so one texture per surface family covers the whole arena.
+struct RealisticAssets {
+    bool ready = false;
+    Texture2D concreteTex{};
+    Texture2D wallTex{};
+    Texture2D crateTex{};
+    Texture2D asphaltTex{};
+    Texture2D vignette{};
+    Model concreteModel{}; // 2x2x2 textured cubes, scaled per box at draw time
+    Model wallModel{};
+    Model crateModel{};
+    Model groundModel{};
+};
+
+float DetailHash01(int x, int y, uint32_t seed) {
+    uint32_t h = seed ^ (static_cast<uint32_t>(x) * 374761393u) ^
+                 (static_cast<uint32_t>(y) * 668265263u);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return static_cast<float>((h >> 8) & 0xffu) / 255.0f;
+}
+
+// kind: 0 concrete, 1 block wall, 2 wood crate, 3 asphalt
+Texture2D MakeDetailTexture(int kind, uint32_t seed) {
+    const int S = 256;
+    Image img = GenImageColor(S, S, WHITE);
+    for (int y = 0; y < S; y++) {
+        for (int x = 0; x < S; x++) {
+            float n = DetailHash01(x, y, seed);
+            float mid = DetailHash01(x / 5, y / 5, seed * 3u + 1u);
+            float coarse = DetailHash01(x / 31, y / 31, seed * 7u + 2u);
+            float shade = 0.80f + 0.09f * n + 0.07f * mid + 0.06f * (coarse - 0.5f);
+            if (kind == 1) { // concrete blocks: per-block value shift
+                int row = y / 32;
+                int col = (x + ((row & 1) * 32)) / 64;
+                shade *= 0.90f + 0.15f * DetailHash01(col, row, seed + 99u);
+            } else if (kind == 2) { // wood planks with grain streaks
+                int plank = y / 36;
+                shade *= 0.86f + 0.20f * DetailHash01(plank, 7, seed + 5u);
+                shade += 0.025f * std::sin(static_cast<float>(y) * 1.35f + n * 5.0f);
+            } else if (kind == 3) { // asphalt: broad tar patches
+                shade *= 0.84f + 0.22f * coarse;
+                shade += 0.03f * std::sin(static_cast<float>(x + y) * 0.11f);
+            } else { // poured concrete
+                shade *= 0.92f + 0.12f * mid;
+            }
+            shade = ClampF(shade, 0.25f, 1.0f);
+            uint8_t v = static_cast<uint8_t>(shade * 255.0f);
+            ImageDrawPixel(&img, x, y, Color{v, v, v, 255});
+        }
+    }
+    const Color seam{88, 88, 88, 255};
+    if (kind == 1) { // block courses
+        for (int y = 0; y < S; y += 32) {
+            ImageDrawLine(&img, 0, y, S - 1, y, seam);
+            int off = ((y / 32) & 1) * 32;
+            for (int vx = off; vx < S; vx += 64) ImageDrawLine(&img, vx, y, vx, y + 31, seam);
+        }
+    } else if (kind == 2) { // plank gaps, battens and nails
+        for (int y = 0; y < S; y += 36) ImageDrawLine(&img, 0, y, S - 1, y, seam);
+        ImageDrawRectangleRec(&img, {6, 0, 14, S}, Color{150, 150, 150, 255});
+        ImageDrawRectangleRec(&img, {236, 0, 14, S}, Color{150, 150, 150, 255});
+        for (int y = 16; y < S; y += 36) {
+            ImageDrawRectangleRec(&img, {11, static_cast<float>(y), 4, 4}, seam);
+            ImageDrawRectangleRec(&img, {241, static_cast<float>(y), 4, 4}, seam);
+        }
+    } else { // slab seams (tile edges + mid cross) and cracks
+        ImageDrawLine(&img, 0, 0, S - 1, 0, seam);
+        ImageDrawLine(&img, 0, 0, 0, S - 1, seam);
+        const Color soft{150, 150, 150, 255};
+        ImageDrawLine(&img, 128, 0, 128, S - 1, soft);
+        ImageDrawLine(&img, 0, 128, S - 1, 128, soft);
+        std::mt19937 crng(seed);
+        for (int c = 0; c < 5; c++) {
+            int px = static_cast<int>(crng() % S);
+            int py = static_cast<int>(crng() % S);
+            for (int s = 0; s < 24; s++) {
+                int nx = px + static_cast<int>(crng() % 17) - 8;
+                int ny = py + static_cast<int>(crng() % 17) - 8;
+                ImageDrawLine(&img, px, py, nx, ny, seam);
+                px = nx;
+                py = ny;
+            }
+        }
+    }
+    Texture2D tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    if (tex.id != 0) {
+        GenTextureMipmaps(&tex);
+        SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_8X);
+        SetTextureWrap(tex, TEXTURE_WRAP_REPEAT);
+    }
+    return tex;
+}
+
+Model MakeTexturedCubeModel(Texture2D tex, float uvRepeat) {
+    Mesh mesh = GenMeshCube(2.0f, 2.0f, 2.0f);
+    if (mesh.texcoords && mesh.vertexCount > 0) {
+        for (int i = 0; i < mesh.vertexCount * 2; i++) mesh.texcoords[i] *= uvRepeat;
+    }
+    if (mesh.vertexCount > 0) { // white vertex colours so the shadow shader tints by material
+        mesh.colors = static_cast<unsigned char *>(RL_MALLOC(static_cast<size_t>(mesh.vertexCount) * 4));
+        if (mesh.colors) std::memset(mesh.colors, 255, static_cast<size_t>(mesh.vertexCount) * 4);
+    }
+    UploadMesh(&mesh, false);
+    Model model = LoadModelFromMesh(mesh);
+    if (model.materialCount > 0) SetMaterialTexture(&model.materials[0], MATERIAL_MAP_DIFFUSE, tex);
+    return model;
+}
+
+Texture2D MakeVignetteTexture() {
+    const int S = 256;
+    Image img = GenImageColor(S, S, Color{0, 0, 0, 0});
+    for (int y = 0; y < S; y++) {
+        for (int x = 0; x < S; x++) {
+            float dx = (static_cast<float>(x) - S * 0.5f) / (S * 0.5f);
+            float dy = (static_cast<float>(y) - S * 0.5f) / (S * 0.5f);
+            float d = std::sqrt(dx * dx + dy * dy) * 0.7071f; // 0 centre -> 1 corner
+            float a = ClampF((d - 0.42f) / 0.58f, 0.0f, 1.0f);
+            a = a * a * (3.0f - 2.0f * a);
+            ImageDrawPixel(&img, x, y, Color{0, 0, 0, static_cast<uint8_t>(175.0f * a)});
+        }
+    }
+    Texture2D tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    if (tex.id != 0) {
+        GenTextureMipmaps(&tex);
+        SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+    }
+    return tex;
+}
+
+RealisticAssets LoadRealisticAssets() {
+    RealisticAssets g;
+    g.concreteTex = MakeDetailTexture(0, 0xC0A5u);
+    g.wallTex = MakeDetailTexture(1, 0xB10Cu);
+    g.crateTex = MakeDetailTexture(2, 0xC241u);
+    g.asphaltTex = MakeDetailTexture(3, 0xA5F1u);
+    g.vignette = MakeVignetteTexture();
+    g.concreteModel = MakeTexturedCubeModel(g.concreteTex, 2.5f);
+    g.wallModel = MakeTexturedCubeModel(g.wallTex, 4.0f);
+    g.crateModel = MakeTexturedCubeModel(g.crateTex, 1.0f);
+    g.groundModel = MakeTexturedCubeModel(g.asphaltTex, 28.0f);
+    g.ready = g.concreteTex.id != 0 && g.wallTex.id != 0 && g.crateTex.id != 0 &&
+              g.asphaltTex.id != 0 && g.vignette.id != 0 && g.concreteModel.meshCount > 0 &&
+              g.wallModel.meshCount > 0 && g.crateModel.meshCount > 0 && g.groundModel.meshCount > 0;
+    return g;
+}
+
+void UnloadRealisticAssets(RealisticAssets &g) {
+    if (!g.ready) return;
+    UnloadModel(g.concreteModel);
+    UnloadModel(g.wallModel);
+    UnloadModel(g.crateModel);
+    UnloadModel(g.groundModel);
+    UnloadTexture(g.concreteTex);
+    UnloadTexture(g.wallTex);
+    UnloadTexture(g.crateTex);
+    UnloadTexture(g.asphaltTex);
+    UnloadTexture(g.vignette);
+    g = RealisticAssets{};
+}
+
 // ---- Sound bank ---------------------------------------------------------------
 struct SfxBank {
     Sound shoot{};
+    Sound m4[3]{};      // M4 shot + bolt-cycle variants (cycled per shot)
+    Sound step[2]{};    // footsteps: [0] left [1] right
     Sound hit{};
     Sound kill{};
     Sound reload{};
@@ -159,9 +325,26 @@ struct SfxBank {
         SetSoundPitch(s, pitch);
         PlaySound(s);
     }
-    void PlayShoot(float distance) {
+    void PlayM4(float volume, uint32_t seed) {
+        if (!ready) return;
+        float pitch = 0.985f + static_cast<float>(rand() % 30) / 1000.0f;
+        Play(m4[seed % 3], volume, pitch);
+    }
+    void PlayShoot(float distance, WeaponId weapon = WeaponId::M4, uint32_t seed = 0) {
         float vol = distance <= 0.01f ? 1.0f : ClampF(9.0f / (9.0f + distance), 0.06f, 1.0f);
-        Play(shoot, vol, 0.95f + static_cast<float>(rand()) / RAND_MAX * 0.1f);
+        float pitch = 0.95f + static_cast<float>(rand()) / RAND_MAX * 0.1f;
+        if (weapon == WeaponId::Pistol) Play(pistol, vol, pitch);
+        else if (weapon == WeaponId::Katana) Play(katana, vol * 0.7f, pitch);
+        else if (weapon == WeaponId::M4) PlayM4(vol, seed);
+        else Play(shoot, vol, pitch);
+    }
+    void PlayFootstep(bool leftFoot, float volume, float pitch, float pan) {
+        if (!ready) return;
+        Sound s = step[leftFoot ? 0 : 1];
+        SetSoundVolume(s, std::max(0.0f, std::min(1.0f, volume)));
+        SetSoundPitch(s, pitch);
+        SetSoundPan(s, std::max(0.0f, std::min(1.0f, pan)));
+        PlaySound(s);
     }
 };
 
@@ -203,6 +386,11 @@ SfxBank LoadSfxBank(Settings &settings) {
         return SoundFromPcm(synth);
     };
     bank.shoot = loadOrSynth("assets/sfx/shoot.wav", GenerateShot());
+    bank.m4[0] = loadOrSynth("assets/sfx/m4_1.wav", GenerateM4Shot(0));
+    bank.m4[1] = loadOrSynth("assets/sfx/m4_2.wav", GenerateM4Shot(1));
+    bank.m4[2] = loadOrSynth("assets/sfx/m4_3.wav", GenerateM4Shot(2));
+    bank.step[0] = loadOrSynth("assets/sfx/step_left.wav", GenerateFootstep(true));
+    bank.step[1] = loadOrSynth("assets/sfx/step_right.wav", GenerateFootstep(false));
     bank.hit = loadOrSynth("assets/sfx/hit.wav", GenerateHitTick());
     bank.kill = loadOrSynth("assets/sfx/kill.wav", GenerateKillConfirm());
     bank.reload = loadOrSynth("assets/sfx/reload.wav", GenerateReload());
@@ -242,6 +430,11 @@ struct PlayerEnt {
     int rockets = 0;               // authoritative rocket count (host)
     double rocketGateUntil = 0.0;  // host rate-limit for RPG fire
     bool god = false;              // console cheat: host ignores damage to this ent
+    // Footstep audio (per-ent stride accumulator, driven by rendered movement)
+    Vec3 stepAnchor{};
+    float stepAccum = 0.0f;
+    bool stepInit = false;
+    bool stepLeft = true;
 };
 
 struct BotBrain {
@@ -326,6 +519,10 @@ int main(int argc, char **argv) {
     bool shadowsReady = false;
     int shadowMapLoc = -1;
     int lightVPLoc = -1;
+    int pcfRadiusLoc = -1;
+    int fogColorLoc = -1;
+    int fogDensityLoc = -1;
+    int fogEnabledLoc = -1;
     {
         static const char *kShadowVs = R"GLSL(#version 330
 in vec3 vertexPosition;
@@ -361,10 +558,16 @@ uniform vec4 ambient;
 uniform vec3 viewPos;
 uniform mat4 lightVP;
 uniform sampler2D shadowMap;
+uniform sampler2D texture0;
 uniform int shadowMapResolution;
+uniform int pcfRadius;
+uniform vec4 fogColor;
+uniform float fogDensity;
+uniform int fogEnabled;
 void main()
 {
-    vec3 base = fragColor.rgb * colDiffuse.rgb;
+    vec4 texColor = texture(texture0, fragTexCoord);
+    vec3 base = fragColor.rgb * colDiffuse.rgb * texColor.rgb;
     vec3 normal = normalize(fragNormal);
     vec3 l = -lightDir;
     float ndl = max(dot(normal, l), 0.0);
@@ -377,18 +580,26 @@ void main()
     lp.xyz = (lp.xyz + 1.0) / 2.0;
     float bias = max(0.0002 * (1.0 - dot(normal, l)), 0.00002) + 0.00001;
     int sc = 0;
+    int samples = 0;
     vec2 texel = vec2(1.0 / float(shadowMapResolution));
-    for (int x = -1; x <= 1; x++)
+    for (int x = -pcfRadius; x <= pcfRadius; x++)
     {
-        for (int y = -1; y <= 1; y++)
+        for (int y = -pcfRadius; y <= pcfRadius; y++)
         {
             float sd = texture(shadowMap, lp.xy + texel * vec2(x, y)).r;
             if (lp.z - bias > sd) sc++;
+            samples++;
         }
     }
-    float shf = float(sc) / 9.0;
+    float shf = float(sc) / float(max(samples, 1));
     vec3 col = mix(lit, base * ambient.rgb, shf);
-    finalColor = vec4(col, fragColor.a * colDiffuse.a);
+    if (fogEnabled != 0)
+    {
+        float dist = length(fragPosition - viewPos);
+        float f = clamp(1.0 - exp(-fogDensity * dist), 0.0, 0.85);
+        col = mix(col, fogColor.rgb, f);
+    }
+    finalColor = vec4(col, fragColor.a * colDiffuse.a * texColor.a);
 }
 )GLSL";
         shadowShader = LoadShaderFromMemory(kShadowVs, kShadowFs);
@@ -404,15 +615,28 @@ void main()
         shadowMapLoc = GetShaderLocation(shadowShader, "shadowMap");
         SetShaderValue(shadowShader, GetShaderLocation(shadowShader, "shadowMapResolution"),
                        &shadowRes, SHADER_UNIFORM_INT);
+        pcfRadiusLoc = GetShaderLocation(shadowShader, "pcfRadius");
+        fogColorLoc = GetShaderLocation(shadowShader, "fogColor");
+        fogDensityLoc = GetShaderLocation(shadowShader, "fogDensity");
+        fogEnabledLoc = GetShaderLocation(shadowShader, "fogEnabled");
         // NOTE: on shader failure raylib silently falls back to its default
         // shader, where all custom locations are -1 -- detect it that way.
         bool shaderOk = lightDirLoc >= 0 && lightColLoc >= 0 && ambientLoc >= 0 &&
-                        lightVPLoc >= 0 && shadowMapLoc >= 0 &&
+                        lightVPLoc >= 0 && shadowMapLoc >= 0 && pcfRadiusLoc >= 0 &&
+                        fogColorLoc >= 0 && fogDensityLoc >= 0 && fogEnabledLoc >= 0 &&
                         shadowShader.locs[SHADER_LOC_VECTOR_VIEW] >= 0;
         if (shaderOk) {
             SetShaderValue(shadowShader, lightDirLoc, ld, SHADER_UNIFORM_VEC3);
             SetShaderValue(shadowShader, lightColLoc, lc, SHADER_UNIFORM_VEC4);
             SetShaderValue(shadowShader, ambientLoc, amb, SHADER_UNIFORM_VEC4);
+            int pcfDefault = 1;
+            int fogOff = 0;
+            float fogZero = 0.0f;
+            float fogCol[4] = {0.70f, 0.80f, 0.89f, 1.0f};
+            SetShaderValue(shadowShader, pcfRadiusLoc, &pcfDefault, SHADER_UNIFORM_INT);
+            SetShaderValue(shadowShader, fogColorLoc, fogCol, SHADER_UNIFORM_VEC4);
+            SetShaderValue(shadowShader, fogDensityLoc, &fogZero, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(shadowShader, fogEnabledLoc, &fogOff, SHADER_UNIFORM_INT);
             shadowMapRT = LoadShadowmapRT(2048, 2048);
             shadowsReady = shadowMapRT.id != 0;
         }
@@ -420,6 +644,17 @@ void main()
             UnloadShader(shadowShader);
             shadowShader = Shader{};
         }
+    }
+
+    // Procedural textures/models for the optional realistic-graphics mode.
+    RealisticAssets gfx = LoadRealisticAssets();
+    // DrawMesh forces the material's shader, so textured models must carry the
+    // shadow shader themselves or they (and everything drawn after them) would
+    // lose shadowed lighting. Without shadows they keep the default shader.
+    if (shadowsReady) {
+        Model *texModels[4] = {&gfx.concreteModel, &gfx.wallModel, &gfx.crateModel, &gfx.groundModel};
+        for (Model *m : texModels)
+            if (m && m->materialCount > 0) m->materials[0].shader = shadowShader;
     }
 
     GameMap map = BuildBlockyardMap();
@@ -502,6 +737,11 @@ void main()
 
     float recoil = 0.0f;
     float muzzleTimer = 0.0f;
+    // Own-footstep stride state (remote ents carry theirs in PlayerEnt).
+    Vec3 localStepAnchor{};
+    float localStepAccum = 0.0f;
+    bool localStepInit = false;
+    bool localStepLeft = true;
     float hitmarkTimer = 0.0f;
     float killmarkTimer = 0.0f;
     float damageFlash = 0.0f;
@@ -587,6 +827,9 @@ void main()
         godMode = false;
         noTargetCheat = false;
         localBody.noclip = false;
+        localStepInit = false;
+        localStepAccum = 0.0f;
+        localStepLeft = true;
         shakeAmp = 0.0f;
         recoil = 0.0f;
         muzzleTimer = 0.0f;
@@ -663,6 +906,72 @@ void main()
             if (state == AppState::InGame) EnableCursor();
         } else if (state == AppState::InGame) {
             DisableCursor();
+        }
+    };
+
+    // ---- Footstep audio -------------------------------------------------------
+    // Stride accumulator over travelled horizontal distance: returns true once
+    // a full stride has been walked since the last step. Airborne movement and
+    // teleports/respawns reset it so steps never burst on landing/spawn.
+    auto AccumulateFootstep = [&](const Vec3 &prevPos, const Vec3 &pos, bool grounded, Vec3 &anchor,
+                                  float &accum, bool &init, float stride) -> bool {
+        if (!init) {
+            anchor = pos;
+            init = true;
+            accum = 0.0f;
+            return false;
+        }
+        if (!grounded) {
+            anchor = pos;
+            accum = 0.0f;
+            return false;
+        }
+        Vec3 seg = pos - prevPos;
+        seg.y = 0.0f;
+        float segLen = Length(seg);
+        Vec3 fromAnchor = pos - anchor;
+        fromAnchor.y = 0.0f;
+        if (segLen > 2.5f || Length(fromAnchor) > 4.0f) { // teleport / respawn snap
+            anchor = pos;
+            accum = 0.0f;
+            return false;
+        }
+        accum += segLen;
+        anchor = pos;
+        if (accum >= stride) {
+            accum = std::fmod(accum, stride);
+            return true;
+        }
+        return false;
+    };
+
+    // Pitch by the surface under the feet: wood crates brighter, concrete lower.
+    auto FootstepPitchFor = [&](const Vec3 &feet, bool leftFoot) -> float {
+        float pitch = leftFoot ? 0.96f : 1.02f;
+        RayHit under = RaycastMap(map, feet + Vec3{0, 0.3f, 0}, {0, -1, 0}, 0.6f);
+        if (under.hit && under.boxIndex >= 0) {
+            BoxKind kind = map.boxes[static_cast<size_t>(under.boxIndex)].kind;
+            if (kind == BoxKind::Crate) pitch *= 1.10f;
+            else if (kind == BoxKind::Concrete || kind == BoxKind::Platform || kind == BoxKind::Wall)
+                pitch *= 0.92f;
+            else if (kind == BoxKind::Barrier) pitch *= 0.98f;
+        }
+        return pitch;
+    };
+
+    // Bots literally hear a loud (sprinting/standing) local player: nearby bots
+    // outside their vision cone investigate the sound position briefly.
+    // Crouching is quiet -- that is the stealth tool.
+    auto BotsHearLocalFootstep = [&](float hSpeed) {
+        if (!isHost || noTargetCheat || localBody.crouch) return;
+        float hearRange = hSpeed > 6.5f ? 12.0f : 8.0f;
+        for (BotBrain &brain : bots) {
+            PlayerEnt *b = EntOf(brain.id);
+            if (!b || !b->alive) continue;
+            if (Length(b->body.pos - localBody.pos) < hearRange) {
+                brain.lastTargetPos = localBody.pos;
+                brain.memoryTimer = std::max(brain.memoryTimer, 1.6f);
+            }
         }
     };
 
@@ -822,6 +1131,13 @@ void main()
         if (!offline && def.hitscan) {
             Vec3 from = origin + dir * 0.7f;
             transport->Broadcast(MakeTracer(shooterId, seq, from, endPoint, victim != nullptr));
+        }
+        // The host hears other players'/bots' shots positionally (its own shot
+        // already sounded locally in FireShot; clients hear tracers).
+        if (shooterId != localId && IsAudioDeviceReady() &&
+            (def.hitscan || weaponIn == WeaponId::Katana)) {
+            Vec3 sp = shooter ? shooter->body.pos : origin;
+            sfx.PlayShoot(Length(sp - localBody.pos), weaponIn, seq + shooterId);
         }
         if (victim) {
             uint32_t dmg = headshot ? def.headshotDamage : def.damage;
@@ -1108,6 +1424,7 @@ void main()
         if (IsAudioDeviceReady()) {
             if (localWeapon == WeaponId::Pistol) sfx.Play(sfx.pistol, settings.volume, 1.0f);
             else if (localWeapon == WeaponId::Katana) sfx.Play(sfx.katana, settings.volume, 1.0f);
+            else if (localWeapon == WeaponId::M4) sfx.PlayM4(settings.volume, shotSeq);
             else sfx.Play(sfx.shoot, settings.volume, 1.0f);
         }
         recentOwnShots[shotSeq] = now;
@@ -1383,7 +1700,7 @@ void main()
             if (shooter) {
                 shooter->muzzle = 0.06f;
                 float dist = Length(shooter->body.pos - localBody.pos);
-                if (IsAudioDeviceReady()) sfx.PlayShoot(dist);
+                if (IsAudioDeviceReady()) sfx.PlayShoot(dist, shooter->weapon, tr.seq + tr.shooterId);
             }
             break;
         }
@@ -2118,7 +2435,23 @@ void main()
                                IsKeyDown(KEY_C);
             }
             if (localAlive) {
+                Vec3 prevLocalPos = localBody.pos;
                 StepBody(localBody, input, dt, map);
+                // Own footsteps: full volume for walking/sprinting, hushed when crouched.
+                float lhSpeed = std::sqrt(localBody.vel.x * localBody.vel.x +
+                                          localBody.vel.z * localBody.vel.z);
+                float stride = localBody.crouch ? 1.05f : (lhSpeed > 6.5f ? 2.5f : 1.9f);
+                if (AccumulateFootstep(prevLocalPos, localBody.pos, localBody.grounded,
+                                       localStepAnchor, localStepAccum, localStepInit, stride)) {
+                    if (IsAudioDeviceReady()) {
+                        float vol = localBody.crouch ? 0.16f : (lhSpeed > 6.5f ? 0.62f : 0.45f);
+                        float pitch = FootstepPitchFor(localBody.pos, localStepLeft);
+                        sfx.PlayFootstep(localStepLeft, settings.volume * vol, pitch,
+                                         localStepLeft ? 0.43f : 0.57f);
+                    }
+                    localStepLeft = !localStepLeft;
+                    BotsHearLocalFootstep(lhSpeed);
+                }
             }
 
             // Weapon timers + switching + firing.
@@ -2255,6 +2588,28 @@ void main()
             float movedLen = Length(moved);
             if (movedLen > 1e-5f) e.walkPhase += (movedLen / std::max(dt, 1e-4f)) * dt * 1.7f;
             e.renderYaw = AngleDamp(e.renderYaw, e.body.yaw, 11.0f, dt);
+            // Other players'/bots' footsteps: deliberately quiet and short-range
+            // so the soundscape stays undisturbed (own steps are much clearer).
+            if (state == AppState::InGame && !paused && e.alive) {
+                float eSpeed = std::sqrt(e.body.vel.x * e.body.vel.x + e.body.vel.z * e.body.vel.z);
+                float stride = e.body.crouch ? 1.05f : (eSpeed > 6.5f ? 2.5f : 1.9f);
+                if (AccumulateFootstep(prev, e.renderPos, e.body.grounded, e.stepAnchor,
+                                       e.stepAccum, e.stepInit, stride)) {
+                    float dist = Length(e.renderPos - localBody.pos);
+                    float maxVol = e.body.crouch ? 0.045f : 0.10f;
+                    float vol = maxVol * ClampF(1.0f - (dist - 1.5f) / 15.0f, 0.0f, 1.0f);
+                    if (vol > 0.003f && IsAudioDeviceReady()) {
+                        Vec3 to = e.renderPos - localBody.pos;
+                        to.y = 0.0f;
+                        float tl = Length(to);
+                        float side = tl > 0.01f ? Dot(to / tl, RightFromYaw(localBody.yaw)) : 0.0f;
+                        float pitch = FootstepPitchFor(e.renderPos, e.stepLeft) *
+                                      (0.98f + static_cast<float>(rand() % 40) / 1000.0f);
+                        sfx.PlayFootstep(e.stepLeft, settings.volume * vol, pitch, 0.5f + side * 0.32f);
+                    }
+                    e.stepLeft = !e.stepLeft;
+                }
+            }
         }
 
         // ---- Menu updates ----
@@ -2307,9 +2662,21 @@ void main()
         // Solid world, drawn twice when shadows are on: once into the shadow
         // map from the light's view, once for real with the shadow shader.
         auto DrawSolidWorld = [&](bool forShadow) {
+        const bool useReal = settings.realisticGraphics && gfx.ready && !forShadow;
+        const bool realDetail = settings.realisticGraphics && gfx.ready;
+        auto DrawTexturedBox = [&](const Model &model, const Vec3 &center, const Vec3 &size, Color tint) {
+            DrawModelEx(model, ToRay(center), {0, 1, 0}, 0.0f,
+                        {size.x * 0.5f, size.y * 0.5f, size.z * 0.5f}, tint);
+        };
         // Ground + arena floor.
-        DrawCube({0, -0.07f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
-        DrawCube({0, -0.01f, 0}, 2 * H + 1.0f, 0.04f, 2 * H + 1.0f, Color{96, 100, 108, 255});
+        if (useReal) {
+            DrawTexturedBox(gfx.groundModel, {0, -0.07f, 0}, {500.0f, 0.12f, 500.0f}, Color{92, 104, 78, 255});
+            DrawTexturedBox(gfx.groundModel, {0, -0.01f, 0}, {2 * H + 1.0f, 0.04f, 2 * H + 1.0f},
+                            Color{104, 108, 116, 255});
+        } else {
+            DrawCube({0, -0.07f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
+            DrawCube({0, -0.01f, 0}, 2 * H + 1.0f, 0.04f, 2 * H + 1.0f, Color{96, 100, 108, 255});
+        }
         // Yard stripes for scale.
         for (float line = -H; line <= H; line += 8.0f) {
             DrawCube({line, 0.015f, 0}, 0.12f, 0.02f, 2 * H, Color{120, 126, 134, 255});
@@ -2323,14 +2690,24 @@ void main()
             Vec3 s{box.bounds.max.x - box.bounds.min.x, box.bounds.max.y - box.bounds.min.y,
                    box.bounds.max.z - box.bounds.min.z};
             Color col{box.r, box.g, box.b, 255};
-            DrawCube(ToRay(c), s.x, s.y, s.z, col);
-            Color topCol{static_cast<uint8_t>(std::min(255, box.r + 26)),
-                         static_cast<uint8_t>(std::min(255, box.g + 26)),
-                         static_cast<uint8_t>(std::min(255, box.b + 26)), 255};
-            DrawCube({c.x, box.bounds.max.y + 0.012f, c.z}, s.x * 0.995f, 0.025f, s.z * 0.995f, topCol);
-            Color wire{static_cast<uint8_t>(box.r * 0.55f), static_cast<uint8_t>(box.g * 0.55f),
-                       static_cast<uint8_t>(box.b * 0.55f), 255};
-            DrawCubeWires(ToRay(c), s.x, s.y, s.z, wire);
+            if (useReal) {
+                const Model &texModel = box.kind == BoxKind::Crate ? gfx.crateModel
+                                      : box.kind == BoxKind::Wall  ? gfx.wallModel
+                                                                   : gfx.concreteModel;
+                DrawTexturedBox(texModel, c, s, col);
+                Color wire{static_cast<uint8_t>(box.r * 0.45f), static_cast<uint8_t>(box.g * 0.45f),
+                           static_cast<uint8_t>(box.b * 0.45f), 110};
+                DrawCubeWires(ToRay(c), s.x, s.y, s.z, wire);
+            } else {
+                DrawCube(ToRay(c), s.x, s.y, s.z, col);
+                Color topCol{static_cast<uint8_t>(std::min(255, box.r + 26)),
+                             static_cast<uint8_t>(std::min(255, box.g + 26)),
+                             static_cast<uint8_t>(std::min(255, box.b + 26)), 255};
+                DrawCube({c.x, box.bounds.max.y + 0.012f, c.z}, s.x * 0.995f, 0.025f, s.z * 0.995f, topCol);
+                Color wire{static_cast<uint8_t>(box.r * 0.55f), static_cast<uint8_t>(box.g * 0.55f),
+                           static_cast<uint8_t>(box.b * 0.55f), 255};
+                DrawCubeWires(ToRay(c), s.x, s.y, s.z, wire);
+            }
         }
         // Skyline decor.
         for (const MapBox &box : map.decor) {
@@ -2339,7 +2716,14 @@ void main()
                    (box.bounds.min.z + box.bounds.max.z) * 0.5f};
             Vec3 s{box.bounds.max.x - box.bounds.min.x, box.bounds.max.y - box.bounds.min.y,
                    box.bounds.max.z - box.bounds.min.z};
-            DrawCube(ToRay(c), s.x, s.y, s.z, Color{box.r, box.g, box.b, 255});
+            if (useReal) {
+                Color tint{static_cast<uint8_t>(std::min(255, box.r + 30)),
+                           static_cast<uint8_t>(std::min(255, box.g + 32)),
+                           static_cast<uint8_t>(std::min(255, box.b + 34)), 255};
+                DrawTexturedBox(gfx.wallModel, c, s, tint);
+            } else {
+                DrawCube(ToRay(c), s.x, s.y, s.z, Color{box.r, box.g, box.b, 255});
+            }
         }
 
         // Remote players (never the local first-person body).
@@ -2375,7 +2759,20 @@ void main()
                 DrawBoxOriented(torsoC, yaw, 0.0f, {0.64f, torsoH, 0.36f}, torsoCol);
                 Vec3 headC = feet + Vec3{0, e.body.crouch ? 1.28f : 1.62f, 0};
                 DrawBoxOriented(headC, yaw, 0.0f, {0.34f, 0.34f, 0.34f}, Color{232, 190, 150, 255});
-                DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
+                if (realDetail) {
+                    // Tactical details: vest + backpack + helmet + boots.
+                    Color kit{48, 52, 48, 255};
+                    DrawBoxOriented(torsoC + fwd * 0.20f, yaw, 0.0f, {0.54f, torsoH * 0.74f, 0.07f}, kit);
+                    DrawBoxOriented(torsoC - fwd * 0.25f, yaw, 0.0f, {0.44f, torsoH * 0.62f, 0.16f}, kit);
+                    DrawBoxOriented(headC + Vec3{0, 0.15f, 0}, yaw, 0.0f, {0.4f, 0.18f, 0.4f},
+                                    Color{58, 64, 54, 255});
+                    DrawBoxOriented(feet + Vec3{0, 0.06f, 0} + right * 0.16f + fwd * swing, yaw, 0.0f,
+                                    {0.24f, 0.12f, 0.32f}, Color{40, 36, 32, 255});
+                    DrawBoxOriented(feet + Vec3{0, 0.06f, 0} - right * 0.16f - fwd * swing, yaw, 0.0f,
+                                    {0.24f, 0.12f, 0.32f}, Color{40, 36, 32, 255});
+                } else {
+                    DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
+                }
                 // Gun (model depends on the weapon they hold).
                 Vec3 gunC = feet + fwd * 0.42f + Vec3{0, e.body.crouch ? 1.18f : 1.38f, 0} + right * 0.18f;
                 if (e.weapon == WeaponId::Katana) {
@@ -2441,9 +2838,72 @@ void main()
             EndTextureMode();
         }
 
-        ClearBackground(Color{116, 152, 186, 255});
+        const bool realisticOn = settings.realisticGraphics && gfx.ready;
+        ClearBackground(realisticOn ? Color{178, 205, 226, 255} : Color{116, 152, 186, 255});
 
         BeginMode3D(cam);
+        if (realisticOn) {
+            // Gradient sky dome centred on the camera, plus sun and cloud puffs.
+            // Drawn first with the depth mask off; the solid world overwrites it.
+            auto LerpSky = [](Color a, Color b, float t) -> Color {
+                t = ClampF(t, 0.0f, 1.0f);
+                return {static_cast<uint8_t>(a.r + (b.r - a.r) * t),
+                        static_cast<uint8_t>(a.g + (b.g - a.g) * t),
+                        static_cast<uint8_t>(a.b + (b.b - a.b) * t), 255};
+            };
+            const Color horizon{178, 205, 226, 255};
+            const Color midSky{112, 160, 198, 255};
+            const Color zenith{58, 96, 150, 255};
+            auto SkyColor = [&](float elev) -> Color {
+                float e = std::max(0.0f, elev);
+                return e < 0.32f ? LerpSky(horizon, midSky, e / 0.32f)
+                                 : LerpSky(midSky, zenith, (e - 0.32f) / 0.68f);
+            };
+            const float skyR = 420.0f;
+            auto SkyPoint = [&](float elev, float az) -> Vec3 {
+                return {camPos.x + std::cos(elev) * std::sin(az) * skyR,
+                        camPos.y + std::sin(elev) * skyR,
+                        camPos.z + std::cos(elev) * std::cos(az) * skyR};
+            };
+            rlDisableDepthMask();
+            rlDisableBackfaceCulling();
+            rlBegin(RL_TRIANGLES);
+            const int rings = 12, slices = 24;
+            for (int j = 0; j < rings; j++) {
+                float e0 = -0.06f + 1.12f * static_cast<float>(j) / rings;
+                float e1 = -0.06f + 1.12f * static_cast<float>(j + 1) / rings;
+                Color c0 = SkyColor(e0), c1 = SkyColor(e1);
+                for (int i = 0; i < slices; i++) {
+                    float a0 = -kPi + 2.0f * kPi * static_cast<float>(i) / slices;
+                    float a1 = -kPi + 2.0f * kPi * static_cast<float>(i + 1) / slices;
+                    Vec3 p00 = SkyPoint(e0, a0), p01 = SkyPoint(e0, a1);
+                    Vec3 p10 = SkyPoint(e1, a0), p11 = SkyPoint(e1, a1);
+                    auto Tri = [](const Vec3 &p, Color c) {
+                        rlColor4ub(c.r, c.g, c.b, c.a);
+                        rlVertex3f(p.x, p.y, p.z);
+                    };
+                    Tri(p00, c0); Tri(p10, c1); Tri(p11, c1);
+                    Tri(p00, c0); Tri(p11, c1); Tri(p01, c0);
+                }
+            }
+            rlEnd();
+            Vec3 sunPos = camPos - lightDirV * 360.0f;
+            DrawSphere(ToRay(sunPos), 26.0f, Color{255, 240, 200, 70});
+            DrawSphere(ToRay(sunPos), 13.0f, Color{255, 246, 214, 255});
+            for (int i = 0; i < 8; i++) {
+                float ang = 2.39996f * static_cast<float>(i);
+                float rad = 170.0f + 35.0f * static_cast<float>(i % 3);
+                float drift = std::sin(static_cast<float>(now) * 0.01f + static_cast<float>(i)) * 8.0f;
+                Vec3 cc{std::cos(ang) * rad + drift, 54.0f + 9.0f * static_cast<float>(i % 3),
+                        std::sin(ang) * rad};
+                Color cloud{245, 248, 252, 150};
+                DrawSphere(ToRay(cc), 9.0f, cloud);
+                DrawSphere(ToRay(cc + Vec3{8, 1, 2}), 6.5f, cloud);
+                DrawSphere(ToRay(cc + Vec3{-8, 0, -2}), 7.0f, cloud);
+            }
+            rlEnableDepthMask();
+            rlEnableBackfaceCulling();
+        }
         if (shadowsReady) {
             rlEnableShader(shadowShader.id);
             const int slot = 10;
@@ -2454,6 +2914,14 @@ void main()
             Vector3 viewPos = ToRay(camPos);
             SetShaderValue(shadowShader, shadowShader.locs[SHADER_LOC_VECTOR_VIEW], &viewPos,
                            SHADER_UNIFORM_VEC3);
+            int pcfR = realisticOn ? 2 : 1;
+            int fogOn = realisticOn ? 1 : 0;
+            float fogD = realisticOn ? 0.0085f : 0.0f;
+            float fogC[4] = {0.70f, 0.80f, 0.89f, 1.0f};
+            SetShaderValue(shadowShader, pcfRadiusLoc, &pcfR, SHADER_UNIFORM_INT);
+            SetShaderValue(shadowShader, fogColorLoc, fogC, SHADER_UNIFORM_VEC4);
+            SetShaderValue(shadowShader, fogDensityLoc, &fogD, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(shadowShader, fogEnabledLoc, &fogOn, SHADER_UNIFORM_INT);
         }
         DrawSolidWorld(false);
         if (shadowsReady) rlDisableShader();
@@ -2540,6 +3008,14 @@ void main()
             }
         }
         EndMode3D();
+
+        // Realistic colour grade: subtle warm wash + vignette (HUD drawn later stays crisp).
+        if (realisticOn) {
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{255, 190, 120, 10});
+            DrawTexturePro(gfx.vignette, {0, 0, static_cast<float>(gfx.vignette.width),
+                                          static_cast<float>(gfx.vignette.height)},
+                           {0, 0, sw, sh}, {0, 0}, 0.0f, WHITE);
+        }
 
         // ---- Menu screens (raygui must run inside BeginDrawing) ----
         if (state == AppState::Menu) {
@@ -3060,6 +3536,7 @@ void main()
         UnloadShadowmapRT(shadowMapRT);
         UnloadShader(shadowShader);
     }
+    UnloadRealisticAssets(gfx);
     CloseAudioDevice();
     CloseWindow();
     return 0;
