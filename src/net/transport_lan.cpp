@@ -222,7 +222,11 @@ void LanTransport::PumpReceive() {
     uint8_t buf[6 + kMaxPayload + 64];
     for (;;) {
         sockaddr_in from{};
+#if defined(_WIN32)
+        int fromLen = static_cast<int>(sizeof(from)); // WinSock uses int*, no socklen_t
+#else
         socklen_t fromLen = sizeof(from);
+#endif
 #if defined(_WIN32)
         int received = recvfrom(sock_, reinterpret_cast<char *>(buf), sizeof(buf), 0,
                                 reinterpret_cast<sockaddr *>(&from), &fromLen);
