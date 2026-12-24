@@ -84,6 +84,15 @@ ctest --test-dir build         # simulation-core tests (headless-safe)
 Headless CI (no GPU/X11): `cmake -S . -B build -DBLOCKYARD_HEADLESS_TESTS_ONLY=ON`
 builds only the core tests.
 
+### Continuous integration
+
+GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds
+the game with the Steamworks backend on **Linux** (`ubuntu-24.04`) and **Windows**
+(`windows-2022`, MSVC) on every push and pull request, runs the core tests, and
+uploads a runnable artifact per platform (`blockyard3d-Linux` /
+`blockyard3d-Windows`: executable + `assets/` + `steam_appid.txt` + the Steamworks
+runtime library) to the run summary.
+
 ### Enabling Steamworks
 
 The Steam backend compiles only when the Steamworks SDK is present; otherwise the

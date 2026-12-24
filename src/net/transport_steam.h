@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+    #define NOMINMAX // keep windows.h from defining min/max macros over std::min/std::max
+#endif
 #include <steam/steam_api.h>
 
 #include "transport.h"
