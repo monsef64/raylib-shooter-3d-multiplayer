@@ -1,0 +1,56 @@
+// player_physics.h -- deterministic character controller (AABB vs. map boxes).
+// Pure simulation: no rendering/network types, so host + tests share it.
+#pragma once
+
+#include "map.h"
+
+namespace rc {
+
+inline constexpr float kPlayerHalf = 0.35f;      // xz half-extent
+inline constexpr float kPlayerHeight = 1.8f;     // standing height
+inline constexpr float kCrouchHeight = 1.15f;    // crouched height
+inline constexpr float kEyeHeight = 1.62f;       // eye above feet, standing
+inline constexpr float kCrouchEyeHeight = 1.0f;  // eye above feet, crouched
+inline constexpr float kWalkSpeed = 5.4f;
+inline constexpr float kSprintMul = 1.38f;
+inline constexpr float kCrouchMul = 0.55f;
+inline constexpr float kGravity = 22.0f;
+inline constexpr float kJumpVelocity = 8.2f;
+inline constexpr float kStepHeight = 0.55f;      // auto-step up to this (stairs)
+
+struct PlayerBody {
+    Vec3 pos;                 // feet centre
+    Vec3 vel;                 // m/s
+    float yaw = 0.0f;         // see math3d.h convention
+    float pitch = 0.0f;
+    bool grounded = false;
+    bool crouch = false;
+    float walkPhase = 0.0f;   // for leg swing animation (render layer)
+
+    float Height() const { return crouch ? kCrouchHeight : kPlayerHeight; }
+    Vec3 Eye() const { return {pos.x, pos.y + (crouch ? kCrouchEyeHeight : kEyeHeight), pos.z}; }
+};
+
+inline Aabb PlayerAabb(const Vec3 &feet, float height) {
+    return {{feet.x - kPlayerHalf, feet.y, feet.z - kPlayerHalf},
+            {feet.x + kPlayerHalf, feet.y + height, feet.z + kPlayerHalf}};
+}
+inline Aabb PlayerAabb(const PlayerBody &b) { return PlayerAabb(b.pos, b.Height()); }
+
+struct MoveInput {
+    Vec3 wishDir;   // world-space desired horizontal move direction (xz), may be zero
+    bool jump = false;
+    bool crouch = false;
+    float speedMul = 1.0f; // sprint 1.38, crouch handled internally via kCrouchMul
+};
+
+// Advance the body by dt against the map. Movement is resolved axis-by-axis
+// (Y, then X, then Z) which gives clean wall sliding; horizontal penetration
+// of <= kStepHeight is stepped onto (stairs / platform steps / low crates).
+void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap &map);
+
+// True if a player AABB at `feet` (with `height`) intersects no map box
+// and does not go below the ground plane.
+bool BodyCollides(const GameMap &map, const Vec3 &feet, float height);
+
+} // namespace rc

@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Generate the game's WAV sound effects procedurally (no audio assets needed).
+
+Mirrors the runtime synthesiser in src/core/audio_synth.cpp so the files in
+assets/sfx/ match what the game generates in-memory when a file is missing.
+
+    python3 tools/gen_sounds.py            # writes assets/sfx/*.wav
+    python3 tools/gen_sounds.py --out DIR  # custom output directory
+
+Layers of the gunshot (shoot.wav):
+  * 4 ms high-frequency noise "crack" (crude high-passed white noise)
+  * low-passed noise body with ~0.22 s exponential decay
+  * pitch-dropping sine thump (150 Hz -> 38 Hz)
+  * short mechanism click at 14 ms
+Everything is soft-clipped, normalised to 0.92 peak and fade-tailed.
+"""
+import argparse
+import math
+import os
+import random
+import struct
+import wave
+
+SR = 44100
+
+
+def soft_clip(x):
+    return math.tanh(x * 1.15)
+
+
+def normalize(samples, target):
+    peak = max(0.0, max(abs(s) for s in samples)) if samples else 0.0
+    if peak < 1e-6:
+        return samples
+    scale = target / peak
+    samples = [soft_clip(s * scale * 1.4) for s in samples]
+    peak = max(0.0, max(abs(s) for s in samples))
+    if peak < 1e-6:
+        return samples
+    scale = target / peak
+    return [s * scale for s in samples]
+
+
+def fade_out(samples, seconds):
+    n = min(int(seconds * SR), len(samples))
+    for i in range(n):
+        idx = len(samples) - n + i
+        g = i / max(1, n)
+        samples[idx] *= (1.0 - g) ** 1.5
+    return samples
+
+
+def silence(seconds):
+    return [0.0] * int(seconds * SR)
+
+
+def gen_shot():
+    rng = random.Random(0xC0FFEE)
+    out = silence(0.35)
+    lp = 0.0
+    phase = 0.0
+    prev_white = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        lp += 0.22 * (w - lp)
+        hp = w - prev_white * 0.96
+        prev_white = w
+        crack_env = (1.0 - t / 0.004) if t < 0.004 else 0.0
+        crack = hp * crack_env * crack_env * 1.5
+        body = lp * math.exp(-t * 17.0) * 1.5
+        freq = 38.0 + 112.0 * math.exp(-t * 26.0)
+        phase += freq * 2.0 * math.pi / SR
+        thump = math.sin(phase) * math.exp(-t * 13.0) * 0.85
+        mech = 0.0
+        if 0.014 < t < 0.017:
+            mech = w * 0.35 * (1.0 - (t - 0.014) / 0.003)
+        out[i] = crack + body + thump + mech
+    return fade_out(normalize(out, 0.92), 0.04)
+
+
+def gen_hit():
+    out = silence(0.07)
+    for i in range(len(out)):
+        t = i / SR
+        env = math.exp(-t * 55.0)
+        out[i] = math.sin(t * 2.0 * math.pi * 1900.0) * env * 0.7
+    return fade_out(normalize(out, 0.8), 0.015)
+
+
+def gen_kill():
+    out = silence(0.22)
+    for i in range(len(out)):
+        t = i / SR
+        freq = 1150.0 if t < 0.09 else 1750.0
+        lt = t if t < 0.09 else t - 0.09
+        env = math.exp(-lt * 22.0)
+        v = math.sin(t * 2.0 * math.pi * freq) * env
+        v += 0.35 * math.sin(t * 2.0 * math.pi * freq * 2.0) * env
+        out[i] = v * 0.6
+    return fade_out(normalize(out, 0.85), 0.05)
+
+
+def gen_reload():
+    rng = random.Random(0xBEEF)
+    out = silence(1.05)
+    clicks = [(0.02, 900.0), (0.42, 650.0), (0.78, 1250.0)]
+    lp = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        lp += 0.3 * (w - lp)
+        v = lp * 0.12
+        for ct, pitch in clicks:
+            dt = t - ct
+            if 0.0 <= dt < 0.045:
+                env = math.exp(-dt * 90.0)
+                v += (w * 0.8 + math.sin(dt * 2.0 * math.pi * pitch) * 0.6) * env
+        out[i] = v
+    return fade_out(normalize(out, 0.8), 0.05)
+
+
+def gen_empty():
+    rng = random.Random(0xD00D)
+    out = silence(0.05)
+    for i in range(len(out)):
+        t = i / SR
+        env = math.exp(-t * 140.0)
+        out[i] = (rng.uniform(-1.0, 1.0) * 0.8 +
+                  math.sin(t * 2.0 * math.pi * 2400.0) * 0.4) * env
+    return fade_out(normalize(out, 0.7), 0.01)
+
+
+def gen_spawn():
+    out = silence(0.16)
+    for i in range(len(out)):
+        t = i / SR
+        freq = 520.0 + 700.0 * (t / 0.16)
+        env = math.sin(math.pi * min(1.0, t / 0.16))
+        out[i] = math.sin(t * 2.0 * math.pi * freq) * env * 0.5
+    return fade_out(normalize(out, 0.7), 0.02)
+
+
+def write_wav(path, samples):
+    frames = b"".join(
+        struct.pack("<h", max(-32767, min(32767, int(max(-1.0, min(1.0, s)) * 32767))))
+        for s in samples
+    )
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SR)
+        wf.writeframes(frames)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "assets", "sfx"),
+                    help="output directory (default: assets/sfx next to the repo root)")
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    sounds = {
+        "shoot.wav": gen_shot(),
+        "hit.wav": gen_hit(),
+        "kill.wav": gen_kill(),
+        "reload.wav": gen_reload(),
+        "empty.wav": gen_empty(),
+        "spawn.wav": gen_spawn(),
+    }
+    for name, samples in sounds.items():
+        path = os.path.join(args.out, name)
+        write_wav(path, samples)
+        peak = max(abs(s) for s in samples)
+        print(f"wrote {path}: {len(samples)/SR:.2f}s peak={peak:.2f}")
+
+
+if __name__ == "__main__":
+    main()

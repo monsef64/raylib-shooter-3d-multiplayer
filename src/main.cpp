@@ -1,0 +1,1980 @@
+// main.cpp -- BLOCKYARD 3D: a small raylib first-person shooter.
+//  * 3D arena with cover blocks (core/map + player_physics)
+//  * Procedurally generated gunshot etc. (core/audio_synth + assets/sfx/*.wav)
+//  * raygui menus + custom HUD (ui/ui.cpp)
+//  * Multiplayer: Steamworks (NetworkingSockets P2P + matchmaking lobbies)
+//    with an automatic LAN-UDP fallback when Steam is unavailable.
+// Host is authoritative for damage/death/respawn; shooting prediction is local.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "raylib.h"
+#include "raymath.h"
+#include "rlgl.h"
+
+#include "core/audio_synth.h"
+#include "core/map.h"
+#include "core/math3d.h"
+#include "core/player_physics.h"
+#include "core/protocol.h"
+#include "net/transport.h"
+#include "net/transport_lan.h"
+#include "settings.h"
+#include "ui/ui.h"
+
+#ifdef RC_USE_STEAM
+#include "net/transport_steam.h"
+#endif
+
+using namespace rc;
+
+namespace {
+
+// ---- Tunables ------------------------------------------------------------------
+constexpr int kMagSize = 30;
+constexpr float kFireInterval = 0.13f;
+constexpr float kReloadTime = 1.4f;
+constexpr float kRespawnDelay = 3.0f;
+constexpr float kStateSendInterval = 0.05f; // 20 Hz
+constexpr float kLookSens = 0.0022f;
+
+const std::array<Color, 8> kPalette = {{
+    {214, 90, 80, 255},  // red
+    {80, 140, 220, 255}, // blue
+    {96, 180, 100, 255}, // green
+    {230, 180, 70, 255}, // amber
+    {170, 110, 210, 255},// purple
+    {90, 200, 195, 255}, // teal
+    {230, 130, 170, 255},// pink
+    {150, 160, 170, 255},// grey
+}};
+Color ColorForId(uint32_t id) { return kPalette[id % kPalette.size()]; }
+
+Vector3 ToRay(const Vec3 &v) { return {v.x, v.y, v.z}; }
+Vec3 ToRc(const Vector3 &v) { return {v.x, v.y, v.z}; }
+
+void DrawTitleCenteredHud(const char *text, float cx, float y, int size, Color color) {
+    int tw = MeasureText(text, size);
+    DrawText(text, static_cast<int>(cx - tw * 0.5f), static_cast<int>(y), size, color);
+}
+
+std::string SanitiseName(std::string name, const std::string &fallback) {
+    name.erase(std::remove_if(name.begin(), name.end(),
+                              [](unsigned char c) { return c < 32 || c == 127; }),
+               name.end());
+    while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+    while (!name.empty() && name.back() == ' ') name.pop_back();
+    if (name.size() > 24) name.resize(24);
+    if (name.empty()) name = fallback;
+    return name;
+}
+
+// Project a world point to screen space with our own camera basis
+// (avoids depending on version-specific projection helpers).
+bool ProjectPoint(const Vec3 &world, const Vec3 &camPos, const Vec3 &right, const Vec3 &upTrue,
+                  const Vec3 &fwd, float fovYRad, float screenW, float screenH, Vector2 &out) {
+    Vec3 d = world - camPos;
+    float cz = Dot(d, fwd);
+    if (cz < 0.15f) return false;
+    float cx = Dot(d, right);
+    float cy = Dot(d, upTrue);
+    float f = 1.0f / std::tan(fovYRad * 0.5f);
+    float aspect = screenW / screenH;
+    float ndcX = (cx * f / aspect) / cz;
+    float ndcY = (cy * f) / cz;
+    out.x = (ndcX * 0.5f + 0.5f) * screenW;
+    out.y = (0.5f - ndcY * 0.5f) * screenH;
+    return true;
+}
+
+// Oriented box via rlgl: local +Z is "forward" for yaw/pitch (see math3d).
+void DrawBoxOriented(const Vec3 &center, float yaw, float pitch, const Vec3 &size, Color color) {
+    rlPushMatrix();
+    rlTranslatef(center.x, center.y, center.z);
+    rlRotatef(-yaw * kRad2Deg, 0.0f, 1.0f, 0.0f);
+    rlRotatef(pitch * kRad2Deg, 1.0f, 0.0f, 0.0f);
+    DrawCube({0, 0, 0}, size.x, size.y, size.z, color);
+    rlPopMatrix();
+}
+
+// ---- Sound bank ---------------------------------------------------------------
+struct SfxBank {
+    Sound shoot{};
+    Sound hit{};
+    Sound kill{};
+    Sound reload{};
+    Sound empty{};
+    Sound spawn{};
+    bool ready = false;
+
+    void Play(Sound s, float volume, float pitch) {
+        if (!ready) return;
+        SetSoundVolume(s, std::max(0.0f, std::min(1.0f, volume)));
+        SetSoundPitch(s, pitch);
+        PlaySound(s);
+    }
+    void PlayShoot(float distance) {
+        float vol = distance <= 0.01f ? 1.0f : ClampF(9.0f / (9.0f + distance), 0.06f, 1.0f);
+        Play(shoot, vol, 0.95f + static_cast<float>(rand()) / RAND_MAX * 0.1f);
+    }
+};
+
+Sound SoundFromPcm(const PcmSfx &pcm) {
+    std::vector<int16_t> data(pcm.samples.size());
+    for (size_t i = 0; i < pcm.samples.size(); i++) {
+        float s = ClampF(pcm.samples[i], -1.0f, 1.0f);
+        data[i] = static_cast<int16_t>(s * 32767.0f);
+    }
+    Wave wave{};
+    wave.frameCount = static_cast<unsigned int>(data.size());
+    wave.sampleRate = static_cast<unsigned int>(pcm.sampleRate);
+    wave.sampleSize = 16;
+    wave.channels = 1;
+    wave.data = data.data();
+    Sound sound = LoadSoundFromWave(wave);
+    return sound;
+}
+
+std::string AssetPath(const char *relative) {
+    const char *exeDir = GetApplicationDirectory();
+    if (exeDir && *exeDir) {
+        std::string p = std::string(exeDir) + relative;
+        if (FileExists(p.c_str())) return p;
+        if (p.size() > 1 && p[p.size() - 1] == '/') {}
+    }
+    if (FileExists(relative)) return relative;
+    return "";
+}
+
+SfxBank LoadSfxBank(Settings &settings) {
+    SfxBank bank;
+    auto loadOrSynth = [&](const char *file, const PcmSfx &synth) -> Sound {
+        std::string path = AssetPath(file);
+        if (!path.empty()) {
+            Sound s = LoadSound(path.c_str());
+            return s;
+        }
+        return SoundFromPcm(synth);
+    };
+    bank.shoot = loadOrSynth("assets/sfx/shoot.wav", GenerateShot());
+    bank.hit = loadOrSynth("assets/sfx/hit.wav", GenerateHitTick());
+    bank.kill = loadOrSynth("assets/sfx/kill.wav", GenerateKillConfirm());
+    bank.reload = loadOrSynth("assets/sfx/reload.wav", GenerateReload());
+    bank.empty = loadOrSynth("assets/sfx/empty.wav", GenerateEmptyClick());
+    bank.spawn = loadOrSynth("assets/sfx/spawn.wav", GenerateSpawnBlip());
+    bank.ready = IsAudioDeviceReady();
+    (void)settings;
+    return bank;
+}
+
+// ---- Entities / FX --------------------------------------------------------------
+struct PlayerEnt {
+    uint32_t id = 0;
+    std::string name = "Player";
+    uint64_t peer = 0; // transport peer key (host side)
+    bool isBot = false;
+    PlayerBody body;   // authoritative/target state
+    Vec3 renderPos;    // smoothed render position (remote players)
+    float renderYaw = 0.0f;
+    float walkPhase = 0.0f;
+    uint32_t health = 100;
+    uint32_t kills = 0;
+    uint32_t deaths = 0;
+    bool alive = true;
+    double lastSeen = 0.0;
+    int pingMs = -1;
+    double respawnAt = -1.0;
+    float hitFlash = 0.0f;
+    float muzzle = 0.0f;
+    bool posKnown = false; // true after first PlayerState (snap, don't glide)
+};
+
+struct BotBrain {
+    uint32_t id = 0;
+    Vec3 waypoint;
+    float fireTimer = 1.0f;
+    float thinkTimer = 0.0f;
+    float strafeTimer = 0.0f;
+    float strafeDir = 1.0f;
+    uint32_t seq = 0;
+};
+
+struct TracerFx {
+    Vec3 from, to;
+    uint32_t shooter = 0;
+    float life = 0.09f;
+    float maxLife = 0.09f;
+    Color color{255, 220, 120, 255};
+};
+struct Particle {
+    Vec3 pos, vel;
+    float life = 0.4f, maxLife = 0.4f;
+    Color color{255, 255, 255, 255};
+    float size = 0.06f;
+};
+struct FeedItem { std::string text; float age = 0.0f; Color color{255, 255, 255, 255}; };
+struct ChatItem { std::string from, text; float age = 0.0f; };
+
+enum class AppState { Menu, Connecting, InGame, Paused };
+
+struct CliOpts {
+    bool offline = false;
+    bool host = false;
+    std::string connect;
+    std::string name;
+    int bots = -1;
+};
+
+CliOpts ParseCli(int argc, char **argv) {
+    CliOpts o;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--offline") o.offline = true;
+        else if (a == "--host") o.host = true;
+        else if (a == "--connect" && i + 1 < argc) o.connect = argv[++i];
+        else if (a == "--name" && i + 1 < argc) o.name = argv[++i];
+        else if (a == "--bots" && i + 1 < argc) o.bots = std::atoi(argv[++i]);
+    }
+    return o;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    CliOpts cli = ParseCli(argc, argv);
+    Settings settings;
+    settings.Load();
+    if (!cli.name.empty()) settings.playerName = cli.name;
+    if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 5);
+
+    SetTraceLogLevel(LOG_WARNING);
+    InitWindow(1280, 720, "BLOCKYARD 3D - raylib Steamworks FPS");
+    SetWindowMinSize(800, 500);
+    SetExitKey(KEY_NULL); // we handle Esc ourselves
+    SetTargetFPS(60);
+    UiInitStyles();
+
+    InitAudioDevice();
+    SetMasterVolume(settings.volume);
+    SfxBank sfx = LoadSfxBank(settings);
+
+    GameMap map = BuildBlockyardMap();
+    std::mt19937 rng(static_cast<unsigned>(rand() ^ (static_cast<unsigned>(time(nullptr)))));
+
+    // ---- Transport factory: Steamworks if alive, else LAN fallback ----------
+    std::unique_ptr<ITransport> transport;
+    bool steamActive = false;
+    std::string statusLine;
+#ifdef RC_USE_STEAM
+    {
+        auto steam = std::make_unique<SteamTransport>();
+        if (steam->SteamAlive()) {
+            steamActive = true;
+            transport = std::move(steam);
+            statusLine = "Steam connected as " + transport->PersonaName() + "  (AppID 480 Spacewar)";
+        } else {
+            statusLine = "Steam unavailable -> LAN fallback (UDP 7777)";
+            transport = std::make_unique<LanTransport>();
+        }
+    }
+#else
+    transport = std::make_unique<LanTransport>();
+    statusLine = "Steamworks SDK not linked -> LAN fallback (UDP 7777). See README to enable Steam.";
+#endif
+
+    std::string displayName;
+    if (!settings.playerName.empty()) displayName = SanitiseName(settings.playerName, "Player");
+    else if (steamActive) displayName = SanitiseName(transport->PersonaName(), "Player");
+    else displayName = "Player" + std::to_string(1000 + (rng() % 9000));
+
+    // ---- Session state ---------------------------------------------------------
+    AppState state = AppState::Menu;
+    MenuState menu;
+    menu.bots = settings.bots;
+    {
+        std::string defName = displayName + "'s server";
+        std::strncpy(menu.serverName, defName.c_str(), sizeof(menu.serverName) - 1);
+    }
+    bool isHost = false;
+    bool offline = false;
+    bool welcomeReceived = false;
+    uint32_t localId = 0;
+    uint32_t nextId = 2;
+    double now = 0.0;
+    double connectStart = 0.0;
+    double lastHostMsgAt = 0.0;
+
+    std::map<uint32_t, PlayerEnt> ents;
+    std::map<uint64_t, uint32_t> peerToId;
+    std::vector<BotBrain> bots;
+    PlayerBody localBody;
+    localBody.pos = map.spawns[0];
+
+    int ammo = kMagSize;
+    float fireCooldown = 0.0f;
+    float reloadTimer = 0.0f;
+    bool emptyClickCool = false;
+    uint32_t shotSeq = 0;
+    std::map<uint32_t, double> recentOwnShots;
+
+    float recoil = 0.0f;
+    float muzzleTimer = 0.0f;
+    float hitmarkTimer = 0.0f;
+    float killmarkTimer = 0.0f;
+    float damageFlash = 0.0f;
+    float lastDamageAge = 99.0f;
+    float lastDamageRelAngle = 0.0f;
+    double deathAt = -100.0;
+    uint32_t killerOfLocal = 0;
+
+    std::vector<TracerFx> tracers;
+    std::vector<Particle> particles;
+    std::vector<FeedItem> feed;
+    std::vector<ChatItem> chatLog;
+    bool chatting = false;
+    char chatBuf[96] = {};
+    int chatLen = 0;
+
+    double stateTimer = 0.0;
+    double helloTimer = 0.0;
+    double pingTimer = 0.0;
+    double sweepTimer = 0.0;
+    double menuTimer = 0.0;
+    uint32_t pingTicket = 1;
+    double pingSentAt = 0.0;
+    float orbitAngle = 0.0f;
+    std::vector<DiscoveredServer> serverCache;
+    Vec3 pendingSpawnPos;
+    uint32_t pendingSpawnId = 0;
+    bool wantQuit = false;
+
+    auto EntOf = [&](uint32_t id) -> PlayerEnt * {
+        auto it = ents.find(id);
+        return it == ents.end() ? nullptr : &it->second;
+    };
+    auto LocalEnt = [&]() -> PlayerEnt * { return EntOf(localId); };
+
+    auto ResetSession = [&]() {
+        ents.clear();
+        peerToId.clear();
+        bots.clear();
+        tracers.clear();
+        particles.clear();
+        feed.clear();
+        chatLog.clear();
+        chatting = false;
+        chatLen = 0;
+        chatBuf[0] = '\0';
+        recentOwnShots.clear();
+        shotSeq = 0;
+        nextId = 2;
+        ammo = kMagSize;
+        fireCooldown = 0.0f;
+        reloadTimer = 0.0f;
+        recoil = 0.0f;
+        muzzleTimer = 0.0f;
+        hitmarkTimer = 0.0f;
+        killmarkTimer = 0.0f;
+        damageFlash = 0.0f;
+        lastDamageAge = 99.0f;
+        deathAt = -100.0;
+        welcomeReceived = false;
+        pendingSpawnId = 0;
+    };
+
+    auto EnemyPositions = [&](uint32_t exceptId) {
+        std::vector<Vec3> out;
+        for (auto &kv : ents) {
+            if (kv.first == exceptId || !kv.second.alive) continue;
+            out.push_back(kv.second.id == localId ? localBody.pos : kv.second.body.pos);
+        }
+        return out;
+    };
+
+    auto PickSpawnFor = [&](uint32_t selfId) -> Vec3 {
+        int idx = PickSpawn(map, EnemyPositions(selfId));
+        return map.spawns[static_cast<size_t>(idx)];
+    };
+
+    auto SpawnParticles = [&](const Vec3 &point, Color color, int count, float speed, float size) {
+        std::uniform_real_distribution<float> dirDist(-1.0f, 1.0f);
+        for (int i = 0; i < count; i++) {
+            if (particles.size() > 400) break;
+            Particle p;
+            p.pos = point;
+            p.vel = {dirDist(rng), dirDist(rng) * 0.9f + 0.3f, dirDist(rng)};
+            p.vel = Normalize(p.vel) * speed * (0.4f + 0.6f * (dirDist(rng) * 0.5f + 0.5f));
+            p.life = p.maxLife = 0.25f + 0.3f * static_cast<float>(rng() % 100) / 100.0f;
+            p.color = color;
+            p.size = size;
+            particles.push_back(p);
+        }
+    };
+
+    auto AddFeed = [&](const std::string &text, Color color) {
+        feed.push_back({text, 0.0f, color});
+        if (feed.size() > 6) feed.erase(feed.begin());
+    };
+
+    auto AddChat = [&](const std::string &from, const std::string &text) {
+        chatLog.push_back({from, text, 0.0f});
+        if (chatLog.size() > 32) chatLog.erase(chatLog.begin());
+    };
+
+    // Forward declarations via std::function for mutually recursive host logic.
+    struct ShotResult {
+        Vec3 endPoint;
+        uint32_t victimId = 0;
+        bool hitPlayer = false;
+    };
+    std::function<ShotResult(uint32_t, const Vec3 &, const Vec3 &, uint32_t)> hostValidateShot;
+    std::function<void(PlayerEnt *, uint32_t, uint32_t, uint32_t)> applyDamageHost;
+    std::function<void(uint32_t, const Vec3 &)> hostRespawnEnt;
+
+    auto BroadcastHealthSync = [&](const PlayerEnt &e) {
+        if (offline) return;
+        transport->Broadcast(MakeHealthSync(e.id, e.name, e.health, e.kills, e.deaths, e.alive));
+    };
+
+    hostRespawnEnt = [&](uint32_t id, const Vec3 &pos) {
+        PlayerEnt *e = EntOf(id);
+        if (!e) return;
+        e->body.pos = pos;
+        e->body.vel = {0, 0, 0};
+        e->health = 100;
+        e->alive = true;
+        e->respawnAt = -1.0;
+        if (id == localId) {
+            localBody.pos = pos;
+            localBody.vel = {0, 0, 0};
+            ammo = kMagSize;
+            reloadTimer = 0.0f;
+            deathAt = -100.0;
+            if (IsAudioDeviceReady()) sfx.Play(sfx.spawn, settings.volume, 1.0f);
+        }
+        if (!offline) {
+            transport->Broadcast(MakeRespawn(id, pos, 100));
+            BroadcastHealthSync(*e);
+        }
+    };
+
+    applyDamageHost = [&](PlayerEnt *victim, uint32_t attackerId, uint32_t damage, uint32_t seq) {
+        if (!victim || !victim->alive) return;
+        victim->health = damage >= victim->health ? 0 : victim->health - damage;
+        victim->hitFlash = 0.18f;
+        if (!offline) {
+            transport->Broadcast(MakeDamage(victim->id, attackerId, damage, victim->health, seq));
+        }
+        bool died = victim->health == 0;
+        if (died) {
+            victim->alive = false;
+            victim->deaths++;
+            victim->respawnAt = now + kRespawnDelay;
+            PlayerEnt *killer = EntOf(attackerId);
+            if (killer && killer->id != victim->id) killer->kills++;
+            if (!offline) {
+                transport->Broadcast(MakeDeath(victim->id, attackerId, victim->deaths,
+                                               killer ? killer->kills : 0));
+                BroadcastHealthSync(*victim);
+                if (killer) BroadcastHealthSync(*killer);
+            }
+            std::string kName = killer ? killer->name : "?";
+            AddFeed(kName + "  >  " + victim->name, Color{255, 190, 120, 255});
+            if (victim->id == localId) deathAt = now;
+        } else if (!offline) {
+            BroadcastHealthSync(*victim);
+        }
+        // Host-local feedback for the host player.
+        if (attackerId == localId && victim->id != localId) {
+            hitmarkTimer = 0.28f;
+            if (died) {
+                killmarkTimer = 0.6f;
+                if (IsAudioDeviceReady()) sfx.Play(sfx.kill, settings.volume, 1.0f);
+            } else if (IsAudioDeviceReady()) {
+                sfx.Play(sfx.hit, settings.volume, 1.0f);
+            }
+        }
+        if (victim->id == localId && attackerId != localId) {
+            damageFlash = 1.0f;
+            PlayerEnt *att = EntOf(attackerId);
+            if (att) {
+                Vec3 from = att->id == localId ? localBody.pos : att->body.pos;
+                float worldYawTo = std::atan2(from.x - localBody.pos.x, -(from.z - localBody.pos.z));
+                lastDamageRelAngle = WrapAngle(worldYawTo - localBody.yaw);
+                lastDamageAge = 0.0f;
+            }
+        }
+    };
+
+    hostValidateShot = [&](uint32_t shooterId, const Vec3 &originIn, const Vec3 &dirIn,
+                           uint32_t seq) -> ShotResult {
+        ShotResult result;
+        PlayerEnt *shooter = EntOf(shooterId);
+        if (!shooter || !shooter->alive) return result;
+        Vec3 eye = shooterId == localId ? localBody.Eye() : shooter->body.Eye();
+        Vec3 origin = originIn;
+        if (Length(origin - eye) > 4.0f) origin = eye; // light anti-cheat clamp
+        Vec3 dir = Normalize(dirIn);
+        if (LengthSq(dir) < 0.5f) return result;
+
+        RayHit worldHit = RaycastMap(map, origin, dir, kShotRange);
+        float bestT = worldHit.hit ? worldHit.t : kShotRange;
+        PlayerEnt *victim = nullptr;
+        bool headshot = false;
+        Vec3 hitPoint = origin + dir * bestT;
+
+        for (auto &kv : ents) {
+            PlayerEnt &e = kv.second;
+            if (e.id == shooterId || !e.alive) continue;
+            Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
+            Aabb box = PlayerAabb(feet, e.body.crouch ? kCrouchHeight : kPlayerHeight);
+            box.min = box.min - Vec3{0.06f, 0.0f, 0.06f};
+            box.max = box.max + Vec3{0.06f, 0.0f, 0.06f};
+            float t = RayAabbT(origin, dir, box, bestT);
+            if (t >= 0.0f && t < bestT) {
+                bestT = t;
+                victim = &e;
+                hitPoint = origin + dir * t;
+                headshot = hitPoint.y > feet.y + 1.45f;
+            }
+        }
+
+        Vec3 endPoint = victim ? hitPoint
+                               : (worldHit.hit ? worldHit.point : origin + dir * 60.0f);
+        result.endPoint = endPoint;
+        result.victimId = victim ? victim->id : 0;
+        result.hitPlayer = victim != nullptr;
+
+        if (!offline) {
+            Vec3 from = origin + dir * 0.7f;
+            transport->Broadcast(MakeTracer(shooterId, seq, from, endPoint, victim != nullptr));
+        }
+        if (victim) {
+            uint32_t dmg = headshot ? kHeadshotDamage : kBaseDamage;
+            applyDamageHost(victim, shooterId, dmg, seq);
+        }
+        return result;
+    };
+
+    auto CreateBot = [&](int i) {
+        static const char *botNames[] = {"BOT-Alpha", "BOT-Bravo", "BOT-Charlie", "BOT-Delta", "BOT-Echo"};
+        PlayerEnt e;
+        e.id = 900u + static_cast<uint32_t>(i);
+        e.name = botNames[i % 5];
+        e.isBot = true;
+        e.body.pos = PickSpawnFor(e.id);
+        e.renderPos = e.body.pos;
+        e.body.yaw = std::atan2(-e.body.pos.x, e.body.pos.z);
+        e.renderYaw = e.body.yaw;
+        e.lastSeen = now;
+        ents[e.id] = e;
+        BotBrain b;
+        b.id = e.id;
+        b.waypoint = e.body.pos;
+        bots.push_back(b);
+    };
+
+    auto StartOffline = [&](int botCount) {
+        ResetSession();
+        transport->Disconnect(); // leave any network session behind
+        isHost = true;
+        offline = true;
+        welcomeReceived = true;
+        localId = 1;
+        PlayerEnt self;
+        self.id = localId;
+        self.name = displayName;
+        self.body.pos = map.spawns[0];
+        self.renderPos = self.body.pos;
+        ents[localId] = self;
+        localBody = PlayerEnt{}.body;
+        localBody.pos = map.spawns[0];
+        localBody.yaw = 0.0f;
+        for (int i = 0; i < botCount; i++) CreateBot(i);
+        state = AppState::InGame;
+        DisableCursor();
+        AddFeed("Offline match - " + std::to_string(botCount) + " bots", Color{180, 220, 255, 255});
+    };
+
+    auto StartHostGame = [&](const std::string &serverName, int botCount, std::string &err) -> bool {
+        ResetSession();
+        if (!transport->StartHost(serverName, kMaxPlayers, err)) return false;
+        isHost = true;
+        offline = false;
+        welcomeReceived = true;
+        localId = 1;
+        PlayerEnt self;
+        self.id = localId;
+        self.name = displayName;
+        self.body.pos = map.spawns[0];
+        self.renderPos = self.body.pos;
+        ents[localId] = self;
+        localBody = PlayerEnt{}.body;
+        localBody.pos = map.spawns[0];
+        localBody.yaw = 0.0f;
+        for (int i = 0; i < botCount; i++) CreateBot(i);
+        transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+        state = AppState::InGame;
+        DisableCursor();
+        AddFeed("Hosting '" + serverName + "'", Color{180, 220, 255, 255});
+        return true;
+    };
+
+    auto StartClientGame = [&](const DiscoveredServer &server, std::string &err) -> bool {
+        ResetSession();
+        if (!transport->StartClientTo(server, err)) return false;
+        isHost = false;
+        offline = false;
+        localId = 0;
+        localBody.pos = map.spawns[0];
+        localBody.yaw = 0.0f;
+        connectStart = now;
+        lastHostMsgAt = now;
+        state = AppState::Connecting;
+        EnableCursor();
+        return true;
+    };
+
+    auto DisconnectToMenu = [&](const std::string &reason) {
+        if (!offline && state != AppState::Menu) {
+            PlayerEnt *me = LocalEnt();
+            if (!isHost && me) transport->SendToHost(MakeLeave(localId, me->name));
+        }
+        transport->Disconnect();
+        ResetSession();
+        isHost = false;
+        offline = false;
+        state = AppState::Menu;
+        EnableCursor();
+        if (!reason.empty()) statusLine = reason;
+    };
+
+    auto HandleHostLeave = [&](uint32_t id) {
+        PlayerEnt *e = EntOf(id);
+        if (!e) return;
+        std::string name = e->name;
+        uint64_t peer = e->peer;
+        ents.erase(id);
+        if (peer) peerToId.erase(peer);
+        if (!offline) {
+            transport->Broadcast(MakeLeave(id, name));
+            transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+        }
+        AddFeed(name + " left", Color{170, 180, 200, 255});
+    };
+
+    // ---- Shooting ---------------------------------------------------------------
+    auto FireShot = [&]() {
+        shotSeq++;
+        ammo--;
+        fireCooldown = kFireInterval;
+        recoil = 1.0f;
+        muzzleTimer = 0.055f;
+        if (IsAudioDeviceReady()) sfx.Play(sfx.shoot, settings.volume, 1.0f);
+        recentOwnShots[shotSeq] = now;
+
+        Vec3 eye = localBody.Eye();
+        Vec3 dir = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
+        float hSpeed = std::sqrt(localBody.vel.x * localBody.vel.x + localBody.vel.z * localBody.vel.z);
+        float spread = 0.005f + hSpeed * 0.0012f + (!localBody.grounded ? 0.012f : 0.0f) -
+                       (localBody.crouch ? 0.002f : 0.0f);
+        std::uniform_real_distribution<float> sd(-1.0f, 1.0f);
+        Vec3 right = RightFromYaw(localBody.yaw);
+        Vec3 upTrue = Normalize(Cross(right, dir));
+        dir = Normalize(dir + right * (sd(rng) * spread) + upTrue * (sd(rng) * spread));
+
+        Vec3 muzzle = eye + dir * 0.55f + right * 0.16f - upTrue * 0.14f;
+        RayHit predicted = RaycastMap(map, eye, dir, kShotRange);
+        Vec3 predEnd = predicted.hit ? predicted.point : eye + dir * 60.0f;
+        tracers.push_back({muzzle, predEnd, localId, 0.09f, 0.09f, Color{255, 225, 140, 255}});
+
+        if (isHost) {
+            ShotResult r = hostValidateShot(localId, eye, dir, shotSeq);
+            if (r.hitPlayer) {
+                SpawnParticles(r.endPoint, Color{220, 60, 50, 255}, 10, 3.0f, 0.07f);
+            } else {
+                SpawnParticles(r.endPoint, Color{210, 200, 170, 255}, 5, 1.6f, 0.05f);
+            }
+        } else if (!offline) {
+            transport->SendToHost(MakeShot(localId, shotSeq, eye, dir));
+        }
+        if (ammo <= 0) {
+            reloadTimer = kReloadTime;
+            if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+        }
+    };
+
+    // ---- Message handling ---------------------------------------------------------
+    auto HandleMessage = [&](const NetMessage &msg) {
+        if (msg.data.empty()) return;
+        lastHostMsgAt = now;
+        Pkt type = static_cast<Pkt>(msg.data[0]);
+
+        if (isHost) {
+            // ---- Host side ----
+            switch (type) {
+            case Pkt::Hello: {
+                Reader r(msg.data.data(), msg.data.size());
+                r.U8();
+                uint32_t ver = r.U32();
+                std::string name = SanitiseName(r.Str(), "Player");
+                if (!r.ok || ver != kProtocolVersion) {
+                    AddFeed("Rejected old/incompatible client", Color{255, 150, 150, 255});
+                    break;
+                }
+                if (peerToId.count(msg.peer)) break; // duplicate hello
+                if (ents.size() >= kMaxPlayers) {
+                    transport->SendToPeer(msg.peer, MakeChat(0, "SERVER", "Server is full"));
+                    break;
+                }
+                uint32_t id = nextId++;
+                PlayerEnt e;
+                e.id = id;
+                e.name = name;
+                e.peer = msg.peer;
+                e.body.pos = PickSpawnFor(id);
+                e.renderPos = e.body.pos;
+                e.body.yaw = std::atan2(-e.body.pos.x, e.body.pos.z);
+                e.renderYaw = e.body.yaw;
+                e.lastSeen = now;
+                ents[id] = e;
+                peerToId[msg.peer] = id;
+                transport->SendToPeer(msg.peer, MakeWelcome(id));
+                transport->SendToPeer(msg.peer, MakeRespawn(id, e.body.pos, 100));
+                // Roster for the new client, then announce the newcomer to everyone.
+                for (auto &kv : ents) {
+                    const PlayerEnt &o = kv.second;
+                    transport->SendToPeer(msg.peer, MakeHealthSync(o.id, o.name, o.health, o.kills,
+                                                                   o.deaths, o.alive));
+                }
+                BroadcastHealthSync(e);
+                transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+                AddFeed(name + " joined", Color{170, 230, 170, 255});
+                AddChat(name, "joined the game");
+                break;
+            }
+            case Pkt::PlayerState: {
+                auto it = peerToId.find(msg.peer);
+                if (it == peerToId.end()) break;
+                PlayerStateMsg st;
+                if (!ParsePlayerState(msg.data, st)) break;
+                PlayerEnt *e = EntOf(it->second);
+                if (!e) break;
+                e->body.pos = st.pos;
+                e->body.vel = st.vel;
+                e->body.yaw = st.yaw;
+                e->body.pitch = st.pitch;
+                e->body.grounded = (st.flags & kStateGrounded) != 0;
+                e->body.crouch = (st.flags & kStateCrouch) != 0;
+                e->lastSeen = now;
+                break;
+            }
+            case Pkt::Shot: {
+                auto it = peerToId.find(msg.peer);
+                if (it == peerToId.end()) break;
+                ShotMsg shot;
+                if (!ParseShot(msg.data, shot)) break;
+                hostValidateShot(it->second, shot.origin, shot.dir, shot.seq);
+                break;
+            }
+            case Pkt::Chat: {
+                auto it = peerToId.find(msg.peer);
+                if (it == peerToId.end()) break;
+                ChatMsg chat;
+                if (!ParseChat(msg.data, chat) || chat.text.empty()) break;
+                PlayerEnt *e = EntOf(it->second);
+                std::string fromName = e ? e->name : chat.fromName;
+                transport->Broadcast(MakeChat(it->second, fromName, chat.text.substr(0, 96)),
+                                     msg.peer);
+                AddChat(fromName, chat.text.substr(0, 96));
+                break;
+            }
+            case Pkt::Ping: {
+                Reader r(msg.data.data(), msg.data.size());
+                r.U8();
+                uint32_t ticket = r.U32();
+                transport->SendToPeer(msg.peer, MakePong(ticket));
+                break;
+            }
+            case Pkt::Leave: {
+                auto it = peerToId.find(msg.peer);
+                if (it != peerToId.end()) HandleHostLeave(it->second);
+                break;
+            }
+            default:
+                break;
+            }
+            return;
+        }
+
+        // ---- Client side ----
+        switch (type) {
+        case Pkt::Welcome: {
+            Reader r(msg.data.data(), msg.data.size());
+            r.U8();
+            localId = r.U32();
+            welcomeReceived = true;
+            PlayerEnt self;
+            self.id = localId;
+            self.name = displayName;
+            self.body.pos = localBody.pos;
+            self.renderPos = self.body.pos;
+            ents[localId] = self;
+            if (pendingSpawnId == localId) {
+                localBody.pos = pendingSpawnPos;
+                pendingSpawnId = 0;
+            }
+            state = AppState::InGame;
+            DisableCursor();
+            AddFeed("Connected! Good luck.", Color{170, 230, 170, 255});
+            break;
+        }
+        case Pkt::PlayerState: {
+            PlayerStateMsg st;
+            if (!ParsePlayerState(msg.data, st)) break;
+            if (st.id == localId) {
+                // Reconcile extreme drift (e.g. right after joining).
+                if (Length(st.pos - localBody.pos) > 4.0f && welcomeReceived) {
+                    localBody.pos = st.pos;
+                }
+                break;
+            }
+            PlayerEnt *e = EntOf(st.id);
+            if (!e) {
+                PlayerEnt ne;
+                ne.id = st.id;
+                ne.name = "Player" + std::to_string(st.id);
+                ne.body.pos = st.pos;
+                ne.renderPos = st.pos;
+                ne.renderYaw = st.yaw;
+                ne.posKnown = true;
+                ents[st.id] = ne;
+                e = EntOf(st.id);
+            }
+            if (!e->posKnown) { // first sighting: snap instead of gliding across the map
+                e->renderPos = st.pos;
+                e->renderYaw = st.yaw;
+                e->posKnown = true;
+            }
+            e->body.pos = st.pos;
+            e->body.vel = st.vel;
+            e->body.yaw = st.yaw;
+            e->body.pitch = st.pitch;
+            e->body.grounded = (st.flags & kStateGrounded) != 0;
+            e->body.crouch = (st.flags & kStateCrouch) != 0;
+            e->alive = (st.flags & kStateAlive) != 0;
+            e->lastSeen = now;
+            break;
+        }
+        case Pkt::Tracer: {
+            TracerMsg tr;
+            if (!ParseTracer(msg.data, tr)) break;
+            auto recent = recentOwnShots.find(tr.seq);
+            if (tr.shooterId == localId && recent != recentOwnShots.end()) {
+                SpawnParticles(tr.to, tr.hitPlayer ? Color{220, 60, 50, 255}
+                                                   : Color{210, 200, 170, 255},
+                               tr.hitPlayer ? 10 : 5, 2.2f, 0.06f);
+                break;
+            }
+            tracers.push_back({tr.from, tr.to, tr.shooterId, 0.09f, 0.09f,
+                               tr.hitPlayer ? Color{255, 150, 90, 255} : Color{255, 225, 140, 255}});
+            PlayerEnt *shooter = EntOf(tr.shooterId);
+            if (shooter) {
+                shooter->muzzle = 0.06f;
+                float dist = Length(shooter->body.pos - localBody.pos);
+                if (IsAudioDeviceReady()) sfx.PlayShoot(dist);
+            }
+            break;
+        }
+        case Pkt::Damage: {
+            DamageMsg dmg;
+            if (!ParseDamage(msg.data, dmg)) break;
+            PlayerEnt *victim = EntOf(dmg.victimId);
+            if (victim) {
+                victim->health = dmg.victimHealth;
+                victim->hitFlash = 0.18f;
+            }
+            if (dmg.victimId == localId) {
+                damageFlash = 1.0f;
+                PlayerEnt *att = EntOf(dmg.attackerId);
+                if (att) {
+                    float wy = std::atan2(att->body.pos.x - localBody.pos.x,
+                                          -(att->body.pos.z - localBody.pos.z));
+                    lastDamageRelAngle = WrapAngle(wy - localBody.yaw);
+                    lastDamageAge = 0.0f;
+                    killerOfLocal = dmg.attackerId;
+                }
+            }
+            if (dmg.attackerId == localId && dmg.victimId != localId) {
+                hitmarkTimer = 0.28f;
+                if (IsAudioDeviceReady()) sfx.Play(sfx.hit, settings.volume, 1.0f);
+            }
+            break;
+        }
+        case Pkt::Death: {
+            DeathMsg d;
+            if (!ParseDeath(msg.data, d)) break;
+            PlayerEnt *victim = EntOf(d.victimId);
+            PlayerEnt *killer = EntOf(d.killerId);
+            if (victim) { victim->deaths = d.victimDeaths; victim->alive = false; }
+            if (killer) killer->kills = d.killerKills;
+            AddFeed((killer ? killer->name : std::string("?")) + "  >  " +
+                        (victim ? victim->name : std::string("?")),
+                    Color{255, 190, 120, 255});
+            if (d.victimId == localId) deathAt = now;
+            if (d.killerId == localId && d.victimId != localId) {
+                killmarkTimer = 0.6f;
+                if (IsAudioDeviceReady()) sfx.Play(sfx.kill, settings.volume, 1.0f);
+            }
+            break;
+        }
+        case Pkt::Respawn: {
+            RespawnMsg rs;
+            if (!ParseRespawn(msg.data, rs)) break;
+            if (rs.id == localId) {
+                if (!welcomeReceived) {
+                    pendingSpawnPos = rs.pos;
+                    pendingSpawnId = rs.id;
+                    break;
+                }
+                localBody.pos = rs.pos;
+                localBody.vel = {0, 0, 0};
+                ammo = kMagSize;
+                reloadTimer = 0.0f;
+                deathAt = -100.0;
+                if (PlayerEnt *me = EntOf(localId)) {
+                    me->health = rs.health;
+                    me->alive = true;
+                }
+                if (IsAudioDeviceReady()) sfx.Play(sfx.spawn, settings.volume, 1.0f);
+            } else if (PlayerEnt *e = EntOf(rs.id)) {
+                e->body.pos = rs.pos;
+                e->renderPos = rs.pos;
+                e->health = rs.health;
+                e->alive = true;
+            } else {
+                pendingSpawnPos = rs.pos;
+                pendingSpawnId = rs.id;
+            }
+            break;
+        }
+        case Pkt::HealthSync: {
+            HealthSyncMsg hs;
+            if (!ParseHealthSync(msg.data, hs)) break;
+            PlayerEnt *e = EntOf(hs.id);
+            if (!e) {
+                PlayerEnt ne;
+                ne.id = hs.id;
+                ne.name = hs.name;
+                ents[hs.id] = ne;
+                e = EntOf(hs.id);
+            }
+            e->name = hs.name;
+            e->health = hs.health;
+            e->kills = hs.kills;
+            e->deaths = hs.deaths;
+            e->alive = hs.alive;
+            e->isBot = hs.name.rfind("BOT-", 0) == 0;
+            break;
+        }
+        case Pkt::Chat: {
+            ChatMsg chat;
+            if (ParseChat(msg.data, chat)) AddChat(chat.fromName, chat.text);
+            break;
+        }
+        case Pkt::Leave: {
+            Reader r(msg.data.data(), msg.data.size());
+            r.U8();
+            uint32_t id = r.U32();
+            std::string name = r.Str();
+            if (ents.erase(id)) AddFeed(name + " left", Color{170, 180, 200, 255});
+            break;
+        }
+        case Pkt::Pong: {
+            Reader r(msg.data.data(), msg.data.size());
+            r.U8();
+            r.U32();
+            if (PlayerEnt *me = LocalEnt())
+                me->pingMs = static_cast<int>((now - pingSentAt) * 1000.0);
+            break;
+        }
+        default:
+            break;
+        }
+    };
+
+    // ---- Bot simulation (host only) ---------------------------------------------
+    auto SimulateBots = [&](float dt) {
+        std::uniform_real_distribution<float> posDist(-28.0f, 28.0f);
+        std::uniform_real_distribution<float> coneDist(-1.0f, 1.0f);
+        for (BotBrain &brain : bots) {
+            PlayerEnt *ent = EntOf(brain.id);
+            if (!ent || !ent->alive) continue;
+            brain.thinkTimer -= dt;
+            brain.strafeTimer -= dt;
+            if (brain.strafeTimer <= 0.0f) {
+                brain.strafeTimer = 0.7f + static_cast<float>(rng() % 100) / 80.0f;
+                brain.strafeDir = (rng() % 2) ? 1.0f : -1.0f;
+            }
+
+            // Nearest living opponent with line of sight.
+            PlayerEnt *target = nullptr;
+            float bestDist = 1e9f;
+            bool visible = false;
+            for (auto &kv : ents) {
+                PlayerEnt &o = kv.second;
+                if (o.id == ent->id || !o.alive) continue;
+                Vec3 oPos = o.id == localId ? localBody.pos : o.body.pos;
+                float d = Length(oPos - ent->body.pos);
+                if (d < bestDist) {
+                    Vec3 eye = ent->body.Eye();
+                    Vec3 chest = oPos + Vec3{0, 1.25f, 0};
+                    Vec3 to = chest - eye;
+                    float dist = Length(to);
+                    if (dist > 0.001f) {
+                        RayHit wh = RaycastMap(map, eye, Normalize(to), dist);
+                        if (!wh.hit || wh.t > dist - 0.6f) {
+                            target = &o;
+                            bestDist = d;
+                            visible = true;
+                        }
+                    }
+                }
+            }
+
+            MoveInput input;
+            input.speedMul = 0.92f;
+            if (target && visible) {
+                Vec3 oPos = target->id == localId ? localBody.pos : target->body.pos;
+                Vec3 toTarget = oPos - ent->body.pos;
+                toTarget.y = 0.0f;
+                float dist = Length(toTarget);
+                Vec3 fwd = dist > 0.01f ? toTarget / dist : ForwardFromYawPitch(ent->body.yaw, 0);
+                float desiredYaw = std::atan2(fwd.x, -fwd.z);
+                ent->body.yaw = AngleDamp(ent->body.yaw, desiredYaw, 9.0f, dt);
+                ent->body.pitch = AngleDamp(ent->body.pitch, 0.0f, 6.0f, dt);
+                Vec3 right = RightFromYaw(ent->body.yaw);
+                Vec3 wish = right * brain.strafeDir * 0.75f;
+                if (dist > 11.0f) wish += fwd * 0.7f;
+                else if (dist < 4.0f) wish -= fwd * 0.5f;
+                input.wishDir = wish;
+                brain.fireTimer -= dt;
+                if (brain.fireTimer <= 0.0f && dist < 42.0f) {
+                    brain.fireTimer = 0.75f + static_cast<float>(rng() % 100) / 140.0f;
+                    brain.seq++;
+                    Vec3 eye = ent->body.Eye();
+                    Vec3 chest = oPos + Vec3{0, 1.25f, 0};
+                    Vec3 aim = Normalize(chest - eye);
+                    float err = ClampF(dist * 0.0016f, 0.010f, 0.055f);
+                    aim = Normalize(aim + Vec3{coneDist(rng) * err, coneDist(rng) * err * 0.6f,
+                                               coneDist(rng) * err});
+                    hostValidateShot(ent->id, eye, aim, brain.seq);
+                }
+            } else {
+                Vec3 delta = brain.waypoint - ent->body.pos;
+                float wpDist = std::sqrt(delta.x * delta.x + delta.z * delta.z);
+                if (brain.thinkTimer <= 0.0f || wpDist < 2.0f) {
+                    brain.thinkTimer = 3.0f + static_cast<float>(rng() % 100) / 25.0f;
+                    brain.waypoint = {posDist(rng), 0.0f, posDist(rng)};
+                }
+                Vec3 to = brain.waypoint - ent->body.pos;
+                to.y = 0.0f;
+                if (Length(to) > 0.05f) {
+                    input.wishDir = Normalize(to);
+                    float desiredYaw = std::atan2(input.wishDir.x, -input.wishDir.z);
+                    ent->body.yaw = AngleDamp(ent->body.yaw, desiredYaw, 6.0f, dt);
+                }
+                float hSpeed = std::sqrt(ent->body.vel.x * ent->body.vel.x +
+                                         ent->body.vel.z * ent->body.vel.z);
+                if (ent->body.grounded && hSpeed < 0.6f && Length(input.wishDir) > 0.1f &&
+                    (rng() % 10) == 0) {
+                    input.jump = true;
+                }
+            }
+            StepBody(ent->body, input, dt, map);
+        }
+    };
+
+    // ---- CLI convenience starts ---------------------------------------------------
+    if (cli.offline) {
+        StartOffline(settings.bots);
+    } else if (cli.host) {
+        std::string err;
+        StartHostGame(displayName + "'s server", settings.bots, err);
+        if (!err.empty() && state == AppState::Menu) statusLine = err;
+    } else if (!cli.connect.empty()) {
+        DiscoveredServer s;
+        s.address = cli.connect;
+        s.name = "Manual server";
+        std::string err;
+        if (!StartClientGame(s, err) && !err.empty()) statusLine = err;
+    }
+
+    // ---- Main loop ------------------------------------------------------------------
+    while (!wantQuit && !WindowShouldClose()) {
+        float dtRaw = GetFrameTime();
+        float dt = std::min(dtRaw, 0.05f);
+        now += dt;
+        orbitAngle += dt * 0.07f;
+
+        transport->Poll();
+
+        // Steam rich-presence join requests while in the menu.
+        if (state == AppState::Menu) {
+            uint64_t pendingLobby = transport->TakePendingJoinLobby();
+            if (pendingLobby && steamActive) {
+                DiscoveredServer s;
+                s.lobbyId = pendingLobby;
+                s.address = std::to_string(pendingLobby);
+                s.viaSteam = true;
+                s.name = "Steam lobby";
+                std::string err;
+                StartClientGame(s, err);
+                if (!err.empty()) statusLine = err;
+            }
+        }
+
+        // Drain network messages in session states.
+        if (state == AppState::Connecting || state == AppState::InGame ||
+            state == AppState::Paused) {
+            if (!offline) {
+                for (auto &msg : transport->DrainReceived()) HandleMessage(msg);
+            }
+        } else {
+            transport->DrainReceived(); // discard anything stale in menus
+        }
+
+        // Client handshake: (re)send Hello until the host assigns us an id.
+        if (state == AppState::Connecting) {
+            helloTimer -= dt;
+            if (helloTimer <= 0.0) {
+                helloTimer = 0.5;
+                transport->SendToHost(MakeHello(displayName));
+            }
+        }
+
+        bool inGame = (state == AppState::InGame || state == AppState::Paused);
+        bool paused = (state == AppState::Paused);
+        PlayerEnt *localEnt = LocalEnt();
+        bool localAlive = localEnt ? (localEnt->alive && localEnt->health > 0) : false;
+
+        // ---- Pause toggling ----
+        if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && !chatting) {
+            state = AppState::Paused;
+            EnableCursor();
+        } else if (state == AppState::Paused && IsKeyPressed(KEY_ESCAPE)) {
+            state = AppState::InGame;
+            DisableCursor();
+        } else if (state == AppState::Connecting && IsKeyPressed(KEY_ESCAPE)) {
+            DisconnectToMenu("Connection cancelled.");
+        }
+
+        // ---- Host bookkeeping (runs even while paused so the match lives on) ----
+        if (inGame && isHost && localEnt) {
+            // Sync own ent with the local body.
+            localEnt->body = localBody;
+            localEnt->renderPos = localBody.pos;
+            localEnt->renderYaw = localBody.yaw;
+
+            if (!paused) SimulateBots(dt);
+
+            // Respawn timers.
+            for (auto &kv : ents) {
+                PlayerEnt &e = kv.second;
+                if (!e.alive && e.respawnAt > 0.0 && now >= e.respawnAt) {
+                    Vec3 pos = PickSpawnFor(e.id);
+                    hostRespawnEnt(e.id, pos);
+                }
+            }
+
+            // Periodic state broadcast.
+            stateTimer -= dt;
+            if (!offline && stateTimer <= 0.0) {
+                stateTimer = kStateSendInterval;
+                for (auto &kv : ents) {
+                    PlayerEnt &e = kv.second;
+                    uint8_t flags = 0;
+                    if (e.body.grounded) flags |= kStateGrounded;
+                    if (e.body.crouch) flags |= kStateCrouch;
+                    if (e.alive) flags |= kStateAlive;
+                    transport->Broadcast(MakePlayerState(e.id, e.body.pos, e.body.vel, e.body.yaw,
+                                                         e.body.pitch, flags));
+                }
+            }
+
+            // Sweep disconnected clients (steam close / LAN silence / explicit detection).
+            sweepTimer -= dt;
+            if (!offline && sweepTimer <= 0.0) {
+                sweepTimer = 0.7f;
+                auto peers = transport->ConnectedPeers();
+                std::vector<uint32_t> toRemove;
+                for (auto &kv : ents) {
+                    PlayerEnt &e = kv.second;
+                    if (e.id == localId || e.isBot || e.peer == 0) continue;
+                    bool stillThere = std::find(peers.begin(), peers.end(), e.peer) != peers.end();
+                    bool silent = (now - e.lastSeen) > 6.0;
+                    if (!stillThere || silent) toRemove.push_back(e.id);
+                }
+                for (uint32_t id : toRemove) HandleHostLeave(id);
+            }
+        }
+
+        // ---- Client bookkeeping ----
+        if (state == AppState::InGame || state == AppState::Paused) {
+            if (!isHost && !offline && welcomeReceived) {
+                stateTimer -= dt;
+                if (stateTimer <= 0.0) {
+                    stateTimer = kStateSendInterval;
+                    uint8_t flags = 0;
+                    if (localBody.grounded) flags |= kStateGrounded;
+                    if (localBody.crouch) flags |= kStateCrouch;
+                    if (localAlive) flags |= kStateAlive;
+                    transport->SendToHost(MakePlayerState(localId, localBody.pos, localBody.vel,
+                                                          localBody.yaw, localBody.pitch, flags));
+                }
+                pingTimer -= dt;
+                if (pingTimer <= 0.0) {
+                    pingTimer = 1.0f;
+                    pingTicket++;
+                    pingSentAt = now;
+                    transport->SendToHost(MakePing(pingTicket));
+                }
+                // Host watchdog: no packets for a while means the host vanished.
+                if (now - lastHostMsgAt > 6.0 && state == AppState::InGame) {
+                    DisconnectToMenu("Lost connection to host.");
+                }
+            }
+        }
+
+        // Connecting timeout.
+        if (state == AppState::Connecting && now - connectStart > 12.0) {
+            DisconnectToMenu("Timed out connecting to server.");
+        }
+
+        // ---- Local player simulation ----
+        if (state == AppState::InGame) {
+            // Mouse look.
+            if (IsCursorHidden()) {
+                Vector2 md = GetMouseDelta();
+                localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens);
+                localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens,
+                                         -1.45f, 1.45f);
+            }
+
+            // Chat input.
+            if (!chatting && IsKeyPressed(KEY_T) && localAlive) {
+                chatting = true;
+                chatLen = 0;
+                chatBuf[0] = '\0';
+            }
+            if (chatting) {
+                int c = GetCharPressed();
+                while (c > 0) {
+                    if (c >= 32 && c < 127 && chatLen < 95) {
+                        chatBuf[chatLen++] = static_cast<char>(c);
+                        chatBuf[chatLen] = '\0';
+                    }
+                    c = GetCharPressed();
+                }
+                if (IsKeyPressed(KEY_BACKSPACE) && chatLen > 0) {
+                    chatBuf[--chatLen] = '\0';
+                }
+                if (IsKeyPressed(KEY_ESCAPE)) chatting = false;
+                if (IsKeyPressed(KEY_ENTER) && chatLen > 0) {
+                    if (isHost) {
+                        AddChat(displayName, chatBuf);
+                        if (!offline)
+                            transport->Broadcast(MakeChat(localId, displayName, chatBuf), 0);
+                    } else if (!offline) {
+                        transport->SendToHost(MakeChat(localId, displayName, chatBuf));
+                        AddChat(displayName, chatBuf);
+                    }
+                    chatting = false;
+                    chatLen = 0;
+                    chatBuf[0] = '\0';
+                }
+            }
+
+            MoveInput input;
+            if (!chatting && localAlive) {
+                Vec3 fwd{std::sin(localBody.yaw), 0.0f, -std::cos(localBody.yaw)};
+                Vec3 right = RightFromYaw(localBody.yaw);
+                Vec3 wish{0, 0, 0};
+                if (IsKeyDown(KEY_W) || IsKeyDown(KEY_UP)) wish += fwd;
+                if (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN)) wish -= fwd;
+                if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) wish += right;
+                if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) wish -= right;
+                bool sprint = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+                input.wishDir = wish;
+                input.speedMul = sprint ? kSprintMul : 1.0f;
+                input.jump = IsKeyPressed(KEY_SPACE) || IsKeyDown(KEY_SPACE);
+                input.crouch = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+                               IsKeyDown(KEY_C);
+            }
+            if (localAlive) {
+                StepBody(localBody, input, dt, map);
+            }
+
+            // Weapon timers.
+            fireCooldown -= dt;
+            if (reloadTimer > 0.0f) {
+                reloadTimer -= dt;
+                if (reloadTimer <= 0.0f) {
+                    ammo = kMagSize;
+                    reloadTimer = 0.0f;
+                }
+            }
+            if (IsKeyPressed(KEY_R) && reloadTimer <= 0.0f && ammo < kMagSize && localAlive &&
+                !chatting) {
+                reloadTimer = kReloadTime;
+                if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+            }
+            bool firing = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden() && localAlive &&
+                          !chatting && reloadTimer <= 0.0f;
+            if (firing && fireCooldown <= 0.0f) {
+                if (ammo > 0) {
+                    FireShot();
+                    emptyClickCool = false;
+                } else if (!emptyClickCool) {
+                    emptyClickCool = true;
+                    fireCooldown = 0.3f;
+                    if (IsAudioDeviceReady()) sfx.Play(sfx.empty, settings.volume, 1.0f);
+                    reloadTimer = kReloadTime;
+                    if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+                }
+            }
+        }
+
+        // ---- FX / timers update ----
+        recoil = std::max(0.0f, recoil - dt * 7.0f);
+        muzzleTimer = std::max(0.0f, muzzleTimer - dt);
+        hitmarkTimer = std::max(0.0f, hitmarkTimer - dt);
+        killmarkTimer = std::max(0.0f, killmarkTimer - dt);
+        damageFlash = std::max(0.0f, damageFlash - dt * 1.8f);
+        lastDamageAge += dt;
+        for (auto &t : tracers) t.life -= dt;
+        tracers.erase(std::remove_if(tracers.begin(), tracers.end(),
+                                     [](const TracerFx &t) { return t.life <= 0.0f; }),
+                      tracers.end());
+        for (auto &p : particles) {
+            p.life -= dt;
+            p.vel.y -= 6.0f * dt;
+            p.pos += p.vel * dt;
+            if (p.pos.y < 0.02f) { p.pos.y = 0.02f; p.vel.y *= -0.3f; }
+        }
+        particles.erase(std::remove_if(particles.begin(), particles.end(),
+                                       [](const Particle &p) { return p.life <= 0.0f; }),
+                        particles.end());
+        for (auto &f : feed) f.age += dt;
+        feed.erase(std::remove_if(feed.begin(), feed.end(),
+                                  [](const FeedItem &f) { return f.age > 5.0f; }),
+                   feed.end());
+        for (auto &c : chatLog) c.age += dt;
+        chatLog.erase(std::remove_if(chatLog.begin(), chatLog.end(),
+                                     [](const ChatItem &c) { return c.age > 8.0f; }),
+                      chatLog.end());
+        for (auto it = recentOwnShots.begin(); it != recentOwnShots.end();) {
+            if (now - it->second > 2.0) it = recentOwnShots.erase(it);
+            else ++it;
+        }
+        // Remote smoothing + per-ent fx timers.
+        for (auto &kv : ents) {
+            PlayerEnt &e = kv.second;
+            e.hitFlash = std::max(0.0f, e.hitFlash - dt);
+            e.muzzle = std::max(0.0f, e.muzzle - dt);
+            if (e.id == localId) continue;
+            float blend = 1.0f - std::exp(-13.0f * dt);
+            Vec3 prev = e.renderPos;
+            e.renderPos = LerpVec(e.renderPos, e.body.pos, blend);
+            Vec3 moved = e.renderPos - prev;
+            float movedLen = Length(moved);
+            if (movedLen > 1e-5f) e.walkPhase += (movedLen / std::max(dt, 1e-4f)) * dt * 1.7f;
+            e.renderYaw = AngleDamp(e.renderYaw, e.body.yaw, 11.0f, dt);
+        }
+
+        // ---- Menu updates ----
+        if (state == AppState::Menu) {
+            menuTimer -= dt;
+            if (menuTimer <= 0.0) {
+                menuTimer = 0.5f;
+                serverCache = transport->Discovery();
+            }
+        }
+
+        // ================================================================
+        // Rendering
+        // ================================================================
+        float sw = static_cast<float>(GetScreenWidth());
+        float sh = static_cast<float>(GetScreenHeight());
+        Camera3D cam{};
+        cam.fovy = 75.0f;
+        Vec3 camPos;
+        Vec3 camFwd;
+        if (state == AppState::Menu || state == AppState::Connecting) {
+            camPos = {std::cos(orbitAngle) * 40.0f, 21.0f, std::sin(orbitAngle) * 40.0f};
+            Vec3 target{0, 1.0f, 0};
+            cam.position = ToRay(camPos);
+            cam.target = ToRay(target);
+            cam.up = {0, 1, 0};
+            camFwd = Normalize(target - camPos);
+            cam.fovy = 60.0f;
+        } else {
+            camPos = localBody.Eye();
+            camFwd = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
+            cam.position = ToRay(camPos);
+            cam.target = ToRay(camPos + camFwd);
+            cam.up = {0, 1, 0};
+            cam.fovy = 75.0f;
+        }
+        Vec3 camRight = Normalize(Cross(camFwd, Vec3{0, 1, 0}));
+        if (LengthSq(camRight) < 0.01f) camRight = {1, 0, 0};
+        Vec3 camUp = Normalize(Cross(camRight, camFwd));
+
+        BeginDrawing();
+        ClearBackground(Color{116, 152, 186, 255});
+
+        BeginMode3D(cam);
+        // Ground + arena floor.
+        DrawCube({0, -0.07f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
+        float H = map.halfSize;
+        DrawCube({0, -0.01f, 0}, 2 * H + 1.0f, 0.04f, 2 * H + 1.0f, Color{96, 100, 108, 255});
+        // Yard stripes for scale.
+        for (float line = -H; line <= H; line += 8.0f) {
+            DrawCube({line, 0.015f, 0}, 0.12f, 0.02f, 2 * H, Color{120, 126, 134, 255});
+            DrawCube({0, 0.015f, line}, 2 * H, 0.02f, 0.12f, Color{120, 126, 134, 255});
+        }
+        // Collidable cover blocks.
+        for (const MapBox &box : map.boxes) {
+            Vec3 c{(box.bounds.min.x + box.bounds.max.x) * 0.5f,
+                   (box.bounds.min.y + box.bounds.max.y) * 0.5f,
+                   (box.bounds.min.z + box.bounds.max.z) * 0.5f};
+            Vec3 s{box.bounds.max.x - box.bounds.min.x, box.bounds.max.y - box.bounds.min.y,
+                   box.bounds.max.z - box.bounds.min.z};
+            Color col{box.r, box.g, box.b, 255};
+            DrawCube(ToRay(c), s.x, s.y, s.z, col);
+            Color topCol{static_cast<uint8_t>(std::min(255, box.r + 26)),
+                         static_cast<uint8_t>(std::min(255, box.g + 26)),
+                         static_cast<uint8_t>(std::min(255, box.b + 26)), 255};
+            DrawCube({c.x, box.bounds.max.y + 0.012f, c.z}, s.x * 0.995f, 0.025f, s.z * 0.995f, topCol);
+            Color wire{static_cast<uint8_t>(box.r * 0.55f), static_cast<uint8_t>(box.g * 0.55f),
+                       static_cast<uint8_t>(box.b * 0.55f), 255};
+            DrawCubeWires(ToRay(c), s.x, s.y, s.z, wire);
+        }
+        // Skyline decor.
+        for (const MapBox &box : map.decor) {
+            Vec3 c{(box.bounds.min.x + box.bounds.max.x) * 0.5f,
+                   (box.bounds.min.y + box.bounds.max.y) * 0.5f,
+                   (box.bounds.min.z + box.bounds.max.z) * 0.5f};
+            Vec3 s{box.bounds.max.x - box.bounds.min.x, box.bounds.max.y - box.bounds.min.y,
+                   box.bounds.max.z - box.bounds.min.z};
+            DrawCube(ToRay(c), s.x, s.y, s.z, Color{box.r, box.g, box.b, 255});
+        }
+
+        // Remote players (never the local first-person body).
+        if (state != AppState::Menu) {
+            for (auto &kv : ents) {
+                PlayerEnt &e = kv.second;
+                if (e.id == localId || !e.alive) continue;
+                Vec3 feet = e.renderPos;
+                if (Length(feet - camPos) > 90.0f) continue;
+                float yaw = e.renderYaw;
+                Vec3 fwd{std::sin(yaw), 0.0f, -std::cos(yaw)};
+                Vec3 right = RightFromYaw(yaw);
+                Color team = ColorForId(e.id);
+                Color torsoCol = team;
+                if (e.hitFlash > 0.0f) torsoCol = Color{255, 240, 230, 255};
+
+                // Blob shadow projected onto whatever is below.
+                RayHit ground = RaycastMap(map, feet + Vec3{0, 1.5f, 0}, {0, -1, 0}, 6.0f);
+                float shadowY = ground.hit ? ground.point.y : feet.y;
+                DrawCube({feet.x, shadowY + 0.02f, feet.z}, 0.95f, 0.03f, 0.95f, Color{20, 22, 26, 110});
+
+                float swing = std::sin(e.walkPhase) * 0.22f;
+                Color pants{54, 58, 68, 255};
+                Vec3 legL = feet + Vec3{0, 0.38f, 0} + right * 0.16f + fwd * swing;
+                Vec3 legR = feet + Vec3{0, 0.38f, 0} - right * 0.16f - fwd * swing;
+                DrawBoxOriented(legL, yaw, 0.0f, {0.22f, 0.76f, 0.24f}, pants);
+                DrawBoxOriented(legR, yaw, 0.0f, {0.22f, 0.76f, 0.24f}, pants);
+                Vec3 torsoC = feet + Vec3{0, 1.12f, 0};
+                float torsoH = e.body.crouch ? 0.62f : 0.78f;
+                DrawBoxOriented(torsoC, yaw, 0.0f, {0.64f, torsoH, 0.36f}, torsoCol);
+                Vec3 headC = feet + Vec3{0, e.body.crouch ? 1.28f : 1.62f, 0};
+                DrawBoxOriented(headC, yaw, 0.0f, {0.34f, 0.34f, 0.34f}, Color{232, 190, 150, 255});
+                DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
+                // Gun.
+                Vec3 gunC = feet + fwd * 0.42f + Vec3{0, e.body.crouch ? 1.18f : 1.38f, 0} + right * 0.18f;
+                DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.13f, 0.78f}, Color{38, 40, 46, 255});
+                if (e.muzzle > 0.0f) {
+                    Vec3 tip = gunC + fwd * 0.45f + Vec3{0, 0.05f, 0};
+                    DrawBoxOriented(tip, yaw, e.body.pitch, {0.07f, 0.3f, 0.12f}, Color{255, 190, 80, 255});
+                    DrawBoxOriented(tip, yaw, e.body.pitch, {0.3f, 0.07f, 0.12f}, Color{255, 225, 140, 255});
+                }
+            }
+        }
+
+        // Tracers.
+        for (const TracerFx &t : tracers) {
+            float a = t.life / std::max(t.maxLife, 0.001f);
+            Vec3 mid = (t.from + t.to) * 0.5f;
+            Vec3 dirv = t.to - t.from;
+            float len = Length(dirv);
+            if (len < 0.01f) continue;
+            float yaw = std::atan2(dirv.x, -dirv.z);
+            float pitch = std::asin(ClampF(dirv.y / len, -1.0f, 1.0f));
+            Color col = t.color;
+            col.a = static_cast<uint8_t>(255.0f * a);
+            DrawBoxOriented(mid, yaw, pitch, {0.035f, 0.035f, len}, col);
+        }
+        // Particles.
+        for (const Particle &p : particles) {
+            Color col = p.color;
+            col.a = static_cast<uint8_t>(255.0f * (p.life / std::max(p.maxLife, 0.001f)));
+            DrawCube(ToRay(p.pos), p.size, p.size, p.size, col);
+        }
+
+        // First-person viewmodel gun.
+        if ((state == AppState::InGame || state == AppState::Paused) && localAlive) {
+            float bobPhase = localBody.walkPhase;
+            float bobY = std::sin(bobPhase * 2.0f) * 0.012f;
+            float bobX = std::cos(bobPhase) * 0.008f;
+            if (!localBody.grounded) { bobY *= 0.3f; bobX *= 0.3f; }
+            float reloadDip = reloadTimer > 0.0f ? std::sin((1.0f - reloadTimer / kReloadTime) * 3.14159f) * 0.16f : 0.0f;
+            Vec3 gunBase = camPos + camRight * (0.24f + bobX) +
+                           camUp * (-0.21f + bobY - reloadDip) + camFwd * (0.48f - recoil * 0.07f);
+            Color gunCol{42, 44, 50, 255};
+            Color accent{96, 100, 110, 255};
+            DrawBoxOriented(gunBase, localBody.yaw, localBody.pitch + recoil * 0.03f,
+                            {0.085f, 0.15f, 0.62f}, gunCol);
+            Vec3 barrelC = gunBase + camFwd * 0.42f + camUp * 0.035f;
+            DrawBoxOriented(barrelC, localBody.yaw, localBody.pitch + recoil * 0.03f,
+                            {0.045f, 0.045f, 0.34f}, accent);
+            Vec3 magC = gunBase - camFwd * 0.02f - camUp * 0.16f;
+            DrawBoxOriented(magC, localBody.yaw, localBody.pitch + recoil * 0.03f + 0.18f,
+                            {0.06f, 0.22f, 0.09f}, accent);
+            Vec3 sightC = gunBase + camUp * 0.12f - camFwd * 0.05f;
+            DrawBoxOriented(sightC, localBody.yaw, localBody.pitch + recoil * 0.03f,
+                            {0.03f, 0.07f, 0.05f}, Color{220, 70, 60, 255});
+            if (muzzleTimer > 0.0f) {
+                Vec3 tip = barrelC + camFwd * 0.22f;
+                float s = 0.16f + static_cast<float>(rand() % 100) / 500.0f;
+                DrawBoxOriented(tip, localBody.yaw, localBody.pitch, {0.05f, s * 1.6f, 0.1f},
+                                Color{255, 195, 90, 255});
+                DrawBoxOriented(tip, localBody.yaw, localBody.pitch, {s * 1.6f, 0.05f, 0.1f},
+                                Color{255, 230, 150, 255});
+                DrawCube(ToRay(tip), 0.14f, 0.14f, 0.14f, Color{255, 160, 70, 220});
+            }
+        }
+        EndMode3D();
+
+        // ---- Menu screens (raygui must run inside BeginDrawing) ----
+        if (state == AppState::Menu) {
+            MenuContext ctx;
+            ctx.servers = &serverCache;
+            ctx.backendName = transport->BackendName();
+            ctx.steamActive = steamActive;
+            ctx.personaName = displayName;
+            ctx.statusLine = statusLine;
+            MenuActions actions = DrawMenuScreen(menu, ctx, settings);
+            if (actions.refreshRequested) transport->RefreshDiscovery();
+            if (actions.settingsChanged) {
+                SetMasterVolume(settings.volume);
+                settings.Save();
+                if (!settings.playerName.empty())
+                    displayName = SanitiseName(settings.playerName, displayName);
+            }
+            switch (actions.kind) {
+            case MenuActions::Kind::PlayOffline:
+                StartOffline(actions.hostBots);
+                break;
+            case MenuActions::Kind::HostGame: {
+                std::string err;
+                std::string srvName = actions.hostName.empty() ? (displayName + "'s server")
+                                                               : actions.hostName;
+                if (!StartHostGame(srvName, actions.hostBots, err))
+                    statusLine = err.empty() ? "Failed to host game." : err;
+                break;
+            }
+            case MenuActions::Kind::JoinServer: {
+                std::string err;
+                if (!StartClientGame(actions.joinServer, err))
+                    statusLine = err.empty() ? "Failed to connect." : err;
+                break;
+            }
+            case MenuActions::Kind::Quit:
+                wantQuit = true;
+                break;
+            case MenuActions::Kind::None:
+                break;
+            }
+        }
+
+
+        // ---- Nameplates / health bars (screen space) ----
+        if (state == AppState::InGame || state == AppState::Paused) {
+            float fovRad = cam.fovy * kDeg2Rad;
+            for (auto &kv : ents) {
+                PlayerEnt &e = kv.second;
+                if (e.id == localId || !e.alive) continue;
+                Vec3 headPos = e.renderPos + Vec3{0, e.body.crouch ? 1.75f : 2.15f, 0};
+                float dist = Length(e.renderPos - camPos);
+                if (dist > 55.0f) continue;
+                Vector2 sp;
+                if (!ProjectPoint(headPos, camPos, camRight, camUp, camFwd, fovRad, sw, sh, sp))
+                    continue;
+                int nameW = MeasureText(e.name.c_str(), 16);
+                DrawText(e.name.c_str(), static_cast<int>(sp.x - nameW * 0.5f),
+                         static_cast<int>(sp.y - 30), 16, Color{240, 244, 250, 235});
+                if (dist < 45.0f) {
+                    float bw = 46.0f;
+                    float frac = ClampF(e.health / 100.0f, 0.0f, 1.0f);
+                    DrawRectangle(static_cast<int>(sp.x - bw * 0.5f - 1), static_cast<int>(sp.y - 8),
+                                  static_cast<int>(bw + 2), 7, Color{18, 20, 24, 220});
+                    Color hpCol = frac > 0.5f ? Color{92, 205, 110, 255}
+                                   : frac > 0.25f ? Color{235, 190, 80, 255}
+                                                  : Color{230, 90, 80, 255};
+                    DrawRectangle(static_cast<int>(sp.x - bw * 0.5f), static_cast<int>(sp.y - 7),
+                                  static_cast<int>(bw * frac), 5, hpCol);
+                }
+            }
+        }
+
+        // ---- HUD ----
+        if (state == AppState::InGame || state == AppState::Paused) {
+            uint32_t hp = localEnt ? localEnt->health : 100;
+            float cx = sw * 0.5f, cy = sh * 0.5f;
+
+            if (!paused && localAlive) {
+                // Crosshair.
+                float spd = std::sqrt(localBody.vel.x * localBody.vel.x +
+                                      localBody.vel.z * localBody.vel.z);
+                float gap = 7.0f + spd * 1.6f + recoil * 7.0f;
+                float lenC = 9.0f;
+                Color cc{240, 246, 255, 235};
+                DrawLineEx({cx - gap - lenC, cy}, {cx - gap, cy}, 2.0f, cc);
+                DrawLineEx({cx + gap, cy}, {cx + gap + lenC, cy}, 2.0f, cc);
+                DrawLineEx({cx, cy - gap - lenC}, {cx, cy - gap}, 2.0f, cc);
+                DrawLineEx({cx, cy + gap}, {cx, cy + gap + lenC}, 2.0f, cc);
+                DrawCircle(static_cast<int>(cx), static_cast<int>(cy), 1.8f, cc);
+                if (hitmarkTimer > 0.0f || killmarkTimer > 0.0f) {
+                    Color hm = killmarkTimer > 0.0f ? Color{255, 90, 70, 255} : Color{255, 255, 255, 255};
+                    float d1 = 8.0f, d2 = 16.0f;
+                    DrawLineEx({cx - d2, cy - d2}, {cx - d1, cy - d1}, 2.5f, hm);
+                    DrawLineEx({cx + d1, cy - d1}, {cx + d2, cy - d2}, 2.5f, hm);
+                    DrawLineEx({cx - d2, cy + d2}, {cx - d1, cy + d1}, 2.5f, hm);
+                    DrawLineEx({cx + d1, cy + d1}, {cx + d2, cy + d2}, 2.5f, hm);
+                }
+                if (lastDamageAge < 1.4f) {
+                    float a = lastDamageRelAngle;
+                    float r = 48.0f;
+                    Vector2 tip{cx + std::sin(a) * r, cy - std::cos(a) * r};
+                    Vector2 perp{-std::cos(a), -std::sin(a)};
+                    float alpha = ClampF(1.0f - lastDamageAge / 1.4f, 0.0f, 1.0f);
+                    Color dc{255, 70, 60, static_cast<uint8_t>(220.0f * alpha)};
+                    DrawTriangle({tip.x + std::sin(a) * 10.0f, tip.y - std::cos(a) * 10.0f},
+                                 {tip.x + perp.x * 7.0f, tip.y + perp.y * 7.0f},
+                                 {tip.x - perp.x * 7.0f, tip.y - perp.y * 7.0f}, dc);
+                }
+            }
+
+            // Compass.
+            {
+                const char *letters[4] = {"N", "E", "S", "W"};
+                float cardinals[4] = {0.0f, kPi * 0.5f, kPi, -kPi * 0.5f};
+                for (int i = 0; i < 4; i++) {
+                    float rel = WrapAngle(cardinals[i] - localBody.yaw);
+                    if (std::abs(rel) > 1.15f) continue;
+                    float x = cx + (rel / 1.15f) * 190.0f;
+                    int tw = MeasureText(letters[i], 20);
+                    Color col = i == 0 ? Color{255, 120, 110, 255} : Color{235, 242, 252, 255};
+                    DrawText(letters[i], static_cast<int>(x - tw * 0.5f), 14, 20, col);
+                }
+                DrawRectangle(static_cast<int>(cx - 200), 40, 400, 2, Color{255, 255, 255, 70});
+            }
+
+            // Health (bottom-left).
+            {
+                float bx = 22, by = sh - 92, bw = 260;
+                DrawRectangle(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw), 66,
+                              Color{14, 17, 22, 185});
+                DrawRectangleLines(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw),
+                                   66, Color{120, 135, 160, 160});
+                char hpBuf[32];
+                std::snprintf(hpBuf, sizeof(hpBuf), "%u", hp);
+                DrawText(hpBuf, static_cast<int>(bx + 14), static_cast<int>(by + 8), 34,
+                         Color{245, 248, 252, 255});
+                DrawText("HP", static_cast<int>(bx + 14 + MeasureText(hpBuf, 34) + 8),
+                         static_cast<int>(by + 20), 20, Color{170, 185, 205, 255});
+                float frac = ClampF(hp / 100.0f, 0.0f, 1.0f);
+                float pulse = hp <= 35 ? 0.65f + 0.35f * std::sin(now * 7.0) : 1.0f;
+                Color hpCol = frac > 0.5f ? Color{92, 205, 110, 255}
+                              : frac > 0.25f ? Color{235, 190, 80, 255}
+                                             : Color{230, 90, 80, static_cast<uint8_t>(255 * pulse)};
+                DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
+                              static_cast<int>(bw - 28), 8, Color{40, 46, 56, 255});
+                DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
+                              static_cast<int>((bw - 28) * frac), 8, hpCol);
+            }
+
+            // Ammo (bottom-right).
+            {
+                float bw = 200;
+                float bx = sw - bw - 22, by = sh - 92;
+                DrawRectangle(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw), 66,
+                              Color{14, 17, 22, 185});
+                DrawRectangleLines(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw),
+                                   66, Color{120, 135, 160, 160});
+                char ammoBuf[32];
+                std::snprintf(ammoBuf, sizeof(ammoBuf), "%d", ammo);
+                int aw = MeasureText(ammoBuf, 38);
+                DrawText(ammoBuf, static_cast<int>(bx + bw - 24 - aw), static_cast<int>(by + 6), 38,
+                         Color{245, 248, 252, 255});
+                DrawText("/ 30", static_cast<int>(bx + bw - 24 - aw) + aw + 4,
+                         static_cast<int>(by + 20), 20, Color{170, 185, 205, 255});
+                if (reloadTimer > 0.0f) {
+                    float frac = 1.0f - reloadTimer / kReloadTime;
+                    DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
+                                  static_cast<int>(bw - 28), 8, Color{40, 46, 56, 255});
+                    DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
+                                  static_cast<int>((bw - 28) * frac), 8, Color{240, 200, 90, 255});
+                    DrawText("RELOADING", static_cast<int>(bx + 14), static_cast<int>(by + 10), 18,
+                             Color{240, 200, 90, 255});
+                } else if (localBody.crouch) {
+                    DrawText("CROUCHED", static_cast<int>(bx + 14), static_cast<int>(by + 16), 18,
+                             Color{150, 200, 240, 255});
+                }
+            }
+
+            // Minimap (top-left).
+            if (settings.showMinimap) {
+                float ms = 158.0f;
+                float mx = 18, my = 52;
+                float scale = ms / (2.0f * H);
+                auto MapToMini = [&](const Vec3 &w) {
+                    return Vector2{mx + (w.x + H) * scale, my + (w.z + H) * scale};
+                };
+                DrawRectangle(static_cast<int>(mx), static_cast<int>(my), static_cast<int>(ms),
+                              static_cast<int>(ms), Color{12, 15, 20, 190});
+                DrawRectangleLines(static_cast<int>(mx), static_cast<int>(my), static_cast<int>(ms),
+                                   static_cast<int>(ms), Color{140, 155, 180, 200});
+                for (const MapBox &box : map.boxes) {
+                    if (box.kind == BoxKind::Wall) continue;
+                    Vec3 c{(box.bounds.min.x + box.bounds.max.x) * 0.5f, 0,
+                           (box.bounds.min.z + box.bounds.max.z) * 0.5f};
+                    Vector2 p = MapToMini(c);
+                    float sx = (box.bounds.max.x - box.bounds.min.x) * scale;
+                    float sz = (box.bounds.max.z - box.bounds.min.z) * scale;
+                    DrawRectangle(static_cast<int>(p.x - sx * 0.5f), static_cast<int>(p.y - sz * 0.5f),
+                                  std::max(2, static_cast<int>(sx)), std::max(2, static_cast<int>(sz)),
+                                  Color{box.r, box.g, box.b, 140});
+                }
+                for (auto &kv : ents) {
+                    PlayerEnt &e = kv.second;
+                    if (!e.alive) continue;
+                    Vec3 p3 = e.id == localId ? localBody.pos : e.renderPos;
+                    Vector2 p = MapToMini(p3);
+                    if (e.id == localId) {
+                        float ya = e.body.yaw;
+                        Vec3 f = ForwardFromYawPitch(ya, 0);
+                        Vector2 tip{p.x + f.x * 8.0f, p.y + f.z * 8.0f};
+                        Vector2 perp{-f.z, f.x};
+                        DrawTriangle(tip, {p.x + perp.x * 5.0f, p.y + perp.y * 5.0f},
+                                     {p.x - perp.x * 5.0f, p.y - perp.y * 5.0f},
+                                     Color{255, 255, 255, 255});
+                    } else {
+                        Color dc = ColorForId(e.id);
+                        DrawCircle(static_cast<int>(p.x), static_cast<int>(p.y), e.isBot ? 3.0f : 4.0f, dc);
+                    }
+                }
+            }
+
+            // Killfeed (top-right).
+            {
+                float fy = 52.0f;
+                for (auto it = feed.rbegin(); it != feed.rend(); ++it) {
+                    float alphaF = ClampF(1.0f - it->age / 5.0f, 0.0f, 1.0f);
+                    Color col = it->color;
+                    col.a = static_cast<uint8_t>(235.0f * alphaF);
+                    int tw = MeasureText(it->text.c_str(), 18);
+                    DrawRectangle(static_cast<int>(sw - tw - 36), static_cast<int>(fy - 3), tw + 16, 26,
+                                  Color{12, 15, 20, static_cast<uint8_t>(150 * alphaF)});
+                    DrawText(it->text.c_str(), static_cast<int>(sw - tw - 28), static_cast<int>(fy),
+                             18, col);
+                    fy += 30.0f;
+                }
+            }
+
+            // Chat log (bottom-left, above health).
+            {
+                float chy = sh - 118.0f;
+                int shown = 0;
+                for (auto it = chatLog.rbegin(); it != chatLog.rend() && shown < 6; ++it, shown++) {
+                    float alphaF = chatting ? 1.0f : ClampF(1.0f - (it->age - 5.0f) / 3.0f, 0.0f, 1.0f);
+                    if (alphaF <= 0.0f) continue;
+                    std::string line = it->from + ": " + it->text;
+                    int tw = MeasureText(line.c_str(), 17);
+                    float yy = chy - static_cast<float>(shown) * 22.0f;
+                    DrawRectangle(18, static_cast<int>(yy - 2), tw + 14, 22,
+                                  Color{10, 12, 16, static_cast<uint8_t>(140 * alphaF)});
+                    DrawText(line.c_str(), 25, static_cast<int>(yy), 17,
+                             Color{225, 232, 244, static_cast<uint8_t>(240 * alphaF)});
+                }
+                if (chatting) {
+                    std::string prompt = "> " + std::string(chatBuf) + "_";
+                    int tw = MeasureText(prompt.c_str(), 19);
+                    DrawRectangle(18, static_cast<int>(sh - 148), tw + 16, 27, Color{14, 17, 22, 220});
+                    DrawText(prompt.c_str(), 26, static_cast<int>(sh - 144), 19,
+                             Color{255, 240, 190, 255});
+                }
+            }
+
+            // Host waiting hint.
+            if (isHost && !offline && now < 10.0f) {
+                const char *hint = steamActive
+                    ? "Hosting on Steam - friends can find your lobby in Find Servers"
+                    : "Hosting on LAN (UDP 7777) - friends on your network can join";
+                int tw = MeasureText(hint, 18);
+                DrawText(hint, static_cast<int>(cx - tw * 0.5f), 58, 18, Color{190, 220, 255, 230});
+            }
+
+            // Damage vignette (edges only).
+            {
+                float a = damageFlash * 0.4f;
+                if (hp <= 35 && localAlive) a += 0.10f + 0.06f * std::sin(now * 6.0f);
+                if (a > 0.01f) {
+                    uint8_t av = static_cast<uint8_t>(ClampF(a, 0.0f, 0.55f) * 255.0f);
+                    Color vc{200, 30, 25, av};
+                    int edge = 46;
+                    DrawRectangle(0, 0, static_cast<int>(sw), edge, vc);
+                    DrawRectangle(0, static_cast<int>(sh - edge), static_cast<int>(sw), edge, vc);
+                    DrawRectangle(0, 0, edge, static_cast<int>(sh), vc);
+                    DrawRectangle(static_cast<int>(sw - edge), 0, edge, static_cast<int>(sh), vc);
+                }
+            }
+
+            // Death overlay.
+            if (!localAlive && localEnt) {
+                DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{60, 8, 8, 110});
+                DrawTitleCenteredHud("YOU DIED", cx, cy - 60, 44, Color{255, 120, 110, 255});
+                float remain = deathAt > 0 ? std::max(0.0f, static_cast<float>(deathAt + kRespawnDelay - now)) : 0.0f;
+                char buf[96];
+                PlayerEnt *killer = EntOf(killerOfLocal);
+                if (killer && killerOfLocal != 0)
+                    std::snprintf(buf, sizeof(buf), "Killed by %s - respawning in %.0fs",
+                                  killer->name.c_str(), remain);
+                else
+                    std::snprintf(buf, sizeof(buf), "Respawning in %.0fs", remain);
+                DrawTitleCenteredHud(buf, cx, cy - 12, 22, Color{240, 230, 225, 255});
+            }
+
+            // Scoreboard (Tab).
+            if (IsKeyDown(KEY_TAB)) {
+                float pw = 460, ph = 90 + ents.size() * 26.0f;
+                float px = cx - pw * 0.5f, py = sh * 0.5f - ph * 0.5f - 30;
+                DrawRectangle(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
+                              static_cast<int>(ph), Color{12, 15, 20, 232});
+                DrawRectangleLines(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
+                                   static_cast<int>(ph), Color{140, 155, 180, 255});
+                DrawTitleCenteredHud("SCORES", cx, py + 14, 24, Color{240, 245, 252, 255});
+                DrawText("Player", static_cast<int>(px + 24), static_cast<int>(py + 52), 17,
+                         Color{170, 185, 205, 255});
+                DrawText("Kills", static_cast<int>(px + pw - 210), static_cast<int>(py + 52), 17,
+                         Color{170, 185, 205, 255});
+                DrawText("Deaths", static_cast<int>(px + pw - 140), static_cast<int>(py + 52), 17,
+                         Color{170, 185, 205, 255});
+                DrawText("Ping", static_cast<int>(px + pw - 64), static_cast<int>(py + 52), 17,
+                         Color{170, 185, 205, 255});
+                std::vector<PlayerEnt *> rows;
+                for (auto &kv : ents) rows.push_back(&kv.second);
+                std::sort(rows.begin(), rows.end(), [](const PlayerEnt *a, const PlayerEnt *b) {
+                    if (a->kills != b->kills) return a->kills > b->kills;
+                    return a->deaths < b->deaths;
+                });
+                float ry = py + 78;
+                for (PlayerEnt *e : rows) {
+                    if (e->id == localId)
+                        DrawRectangle(static_cast<int>(px + 8), static_cast<int>(ry - 3),
+                                      static_cast<int>(pw - 16), 24, Color{70, 90, 130, 120});
+                    Color nc = e->id == localId ? Color{255, 240, 190, 255} : ColorForId(e->id);
+                    std::string nm = e->name + (e->isBot ? " [BOT]" : "");
+                    DrawText(nm.c_str(), static_cast<int>(px + 24), static_cast<int>(ry), 18, nc);
+                    char kb[32];
+                    std::snprintf(kb, sizeof(kb), "%u", e->kills);
+                    DrawText(kb, static_cast<int>(px + pw - 185), static_cast<int>(ry), 18,
+                             Color{235, 240, 248, 255});
+                    std::snprintf(kb, sizeof(kb), "%u", e->deaths);
+                    DrawText(kb, static_cast<int>(px + pw - 115), static_cast<int>(ry), 18,
+                             Color{235, 240, 248, 255});
+                    std::string ping = e->id == localId
+                                           ? (LocalEnt() && LocalEnt()->pingMs >= 0
+                                                  ? std::to_string(LocalEnt()->pingMs)
+                                                  : "-")
+                                           : (e->isBot ? "0" : (e->pingMs >= 0 ? std::to_string(e->pingMs) : "-"));
+                    // Self ping is stored on the local ent by the Pong handler.
+                    if (e->id == localId && !isHost && localEnt && localEnt->pingMs >= 0)
+                        ping = std::to_string(localEnt->pingMs);
+                    DrawText(ping.c_str(), static_cast<int>(px + pw - 52), static_cast<int>(ry), 18,
+                             Color{235, 240, 248, 255});
+                    ry += 26.0f;
+                }
+            }
+        }
+
+        // ---- Connecting overlay ----
+        if (state == AppState::Connecting) {
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{10, 12, 18, 140});
+            Rectangle panel{sw * 0.5f - 210, sh * 0.5f - 70, 420, 140};
+            DrawRectangleRec(panel, Color{18, 22, 30, 245});
+            DrawRectangleLinesEx(panel, 2, Color{120, 140, 170, 255});
+            int dots = 1 + static_cast<int>(now * 2.0) % 3;
+            std::string txt = std::string("Connecting") + std::string(static_cast<size_t>(dots), '.');
+            int tw = MeasureText(txt.c_str(), 26);
+            DrawText(txt.c_str(), static_cast<int>(panel.x + panel.width * 0.5f - tw * 0.5f),
+                     static_cast<int>(panel.y + 34), 26, Color{240, 245, 252, 255});
+            const char *sub = steamActive ? "Joining Steam lobby..." : "Waiting for host (Welcome)...";
+            tw = MeasureText(sub, 17);
+            DrawText(sub, static_cast<int>(panel.x + panel.width * 0.5f - tw * 0.5f),
+                     static_cast<int>(panel.y + 74), 17, Color{170, 185, 205, 255});
+            DrawText("Esc to cancel", static_cast<int>(panel.x + panel.width * 0.5f - 52),
+                     static_cast<int>(panel.y + 104), 16, Color{140, 155, 175, 255});
+        }
+
+        // ---- Pause panel ----
+        if (state == AppState::Paused) {
+            DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh), Color{8, 10, 14, 150});
+            Rectangle panel{sw * 0.5f - 205, sh * 0.5f - 275, 410, 550};
+            PauseActions pa = DrawPausePanel(panel, settings);
+            if (pa.settingsChanged) {
+                SetMasterVolume(settings.volume);
+                settings.Save();
+            }
+            if (pa.resume) {
+                state = AppState::InGame;
+                DisableCursor();
+            } else if (pa.disconnect) {
+                DisconnectToMenu("");
+            } else if (pa.quit) {
+                wantQuit = true;
+            }
+        }
+
+        EndDrawing();
+    }
+
+    if (state == AppState::InGame || state == AppState::Paused || state == AppState::Connecting)
+        DisconnectToMenu("");
+    settings.Save();
+    CloseAudioDevice();
+    CloseWindow();
+    return 0;
+}
