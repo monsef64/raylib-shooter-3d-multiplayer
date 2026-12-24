@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "../src/core/audio_synth.h"
+#include "../src/core/bot_vision.h"
+#include "../src/core/weapons.h"
 #include "../src/core/map.h"
 #include "../src/core/player_physics.h"
 #include "../src/core/protocol.h"
@@ -229,6 +231,34 @@ static void TestProtocol() {
         CHECK(!ParsePlayerState(MakePing(1), m));
         CHECK(!ParsePlayerState({}, m));
     }
+    // Shot weapon byte round-trip.
+    {
+        ShotMsg m;
+        CHECK(ParseShot(MakeShot(3, 42, {0, 1.6f, 0}, {0, 0, -1}, 2), m));
+        CHECK(m.weapon == 2);
+    }
+    // RPG / pickup / weapon-sync round-trips.
+    {
+        RocketFireMsg rf;
+        CHECK(ParseRocketFire(MakeRocketFire(5, 99), rf));
+        CHECK(rf.ownerId == 5 && rf.seq == 99);
+        RocketStateMsg rs;
+        CHECK(ParseRocketState(MakeRocketState(5, 99, {1, 2, 3}, {0, 0, -42}, true), rs));
+        CHECK(rs.alive && rs.ownerId == 5);
+        CHECK_NEAR(rs.pos.y, 2.0f, 1e-5f);
+        CHECK_NEAR(rs.vel.z, -42.0f, 1e-5f);
+        ExplosionMsg ex;
+        CHECK(ParseExplosion(MakeExplosion({-4, 1, 7}), ex));
+        CHECK_NEAR(ex.pos.x, -4.0f, 1e-5f);
+        PickupSyncMsg ps;
+        CHECK(ParsePickupSync(MakePickupSync(true), ps));
+        CHECK(ps.available);
+        WeaponSyncMsg ws;
+        CHECK(ParseWeaponSync(MakeWeaponSync(8, 3, 2), ws));
+        CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.rockets == 2);
+        CHECK(!ParseRocketState(MakeExplosion({0, 0, 0}), rs));
+        CHECK(kProtocolVersion == 2);
+    }
 }
 
 static void TestAudio() {
@@ -252,6 +282,19 @@ static void TestAudio() {
     CHECK(PeakAbs(empty) > 0.5f && empty.Duration() < 0.1f);
     PcmSfx spawn = GenerateSpawnBlip();
     CHECK(PeakAbs(spawn) > 0.5f);
+
+    // New weapon / explosion sounds: generated, audible, sensible lengths.
+    PcmSfx pistol = GeneratePistolShot();
+    CHECK(PeakAbs(pistol) > 0.6f && pistol.Duration() > 0.1f && pistol.Duration() < 0.25f);
+    PcmSfx katana = GenerateKatanaSwing();
+    CHECK(PeakAbs(katana) > 0.5f && katana.Duration() > 0.15f);
+    PcmSfx rocket = GenerateRocketLaunch();
+    CHECK(PeakAbs(rocket) > 0.6f && rocket.Duration() > 0.3f);
+    PcmSfx boom = GenerateExplosionBoom();
+    CHECK(PeakAbs(boom) > 0.7f && boom.Duration() > 0.6f);
+    PcmSfx pickup = GeneratePickupChime();
+    CHECK(PeakAbs(pickup) > 0.5f);
+    CHECK(RmsLevel(boom) > 0.05);
 
     // WAV writer produces a valid RIFF header.
     const char *path = "core_test_sfx.wav";
@@ -297,10 +340,104 @@ static void TestSettings() {
     std::remove("core_test_bad.cfg");
 }
 
+static void TestBhop() {
+    GameMap map = BuildBlockyardMap();
+    const float dt = 1.0f / 60.0f;
+
+    // Plain run (no jump) tops out at walk speed.
+    {
+        PlayerBody b;
+        b.pos = {0, 0, 24};
+        MoveInput in;
+        in.wishDir = {0, 0, -1};
+        StepSeconds(b, in, 1.2f, map); // stops before the z=13 barrier
+        float hs = std::sqrt(b.vel.x * b.vel.x + b.vel.z * b.vel.z);
+        CHECK_NEAR(hs, kWalkSpeed, kWalkSpeed * 0.08f);
+    }
+    // Strafe-bhop: wishDir angled ~35 degrees off velocity each frame while
+    // holding jump must build speed well past walk speed (Half-Life style).
+    {
+        PlayerBody b;
+        b.pos = {0, 0, 24};
+        MoveInput in;
+        in.jump = true; // held down: re-jumps the instant we land
+        float maxSpeed = 0.0f;
+        for (int i = 0; i < 900; i++) {
+            float hs = std::sqrt(b.vel.x * b.vel.x + b.vel.z * b.vel.z);
+            if (hs > 0.1f) {
+                float ca = std::cos(0.85f), sa = std::sin(0.85f);
+                float dx = b.vel.x / hs, dz = b.vel.z / hs;
+                in.wishDir = {dx * ca + dz * sa, 0.0f, -dx * sa + dz * ca};
+            } else {
+                in.wishDir = {0, 0, -1};
+            }
+            StepBody(b, in, dt, map);
+            hs = std::sqrt(b.vel.x * b.vel.x + b.vel.z * b.vel.z);
+            if (hs > maxSpeed) maxSpeed = hs;
+            if (std::abs(b.pos.x) > 29.0f || std::abs(b.pos.z) > 29.0f) {
+                b.pos = {0, 0, 20};
+                b.vel = {0, 0, -hs * 0.85f};
+            }
+        }
+        CHECK(maxSpeed > kWalkSpeed * 1.3f);
+    }
+    // Holding jump with no input must not conjure speed from nothing.
+    {
+        PlayerBody b;
+        b.pos = {12, 0, 12};
+        MoveInput in;
+        in.jump = true;
+        StepSeconds(b, in, 2.0f, map);
+        float hs = std::sqrt(b.vel.x * b.vel.x + b.vel.z * b.vel.z);
+        CHECK(hs < 0.1f);
+    }
+}
+
+static void TestWeapons() {
+    CHECK(WeaponDefOf(WeaponId::M4).magSize == 30);
+    CHECK(WeaponDefOf(WeaponId::M4).damage == 25);
+    CHECK(WeaponDefOf(WeaponId::M4).hitscan);
+    CHECK(WeaponDefOf(WeaponId::Pistol).magSize == 12);
+    CHECK(WeaponDefOf(WeaponId::Pistol).damage > WeaponDefOf(WeaponId::M4).damage);
+    CHECK(WeaponDefOf(WeaponId::Katana).magSize == 0);
+    CHECK(!WeaponDefOf(WeaponId::Katana).hitscan);
+    CHECK(WeaponDefOf(WeaponId::Katana).range < 3.0f);
+    CHECK(WeaponDefOf(WeaponId::Katana).damage == 55);
+    CHECK(WeaponDefOf(WeaponId::Rpg).magSize == 1);
+    CHECK(kRocketSpeed > 30.0f);
+    CHECK(kRocketSplashRadius > 4.0f);
+    CHECK(kRocketMaxDamage >= 100.0f);
+    CHECK(kRpgRocketsOnPickup == 3);
+    CHECK_NEAR(kRpgPickupPos.x, 0.0f, 1e-6f);
+    CHECK_NEAR(kRpgPickupPos.y, 1.5f, 1e-6f);
+    CHECK_NEAR(kRpgPickupPos.z, 0.0f, 1e-6f);
+}
+
+static void TestBotVision() {
+    const float halfRad = 65.0f * 3.14159265f / 180.0f;
+    const float prox = 5.5f;
+    Vec3 bot{0, 0, 0};
+    float yaw = 0.0f; // facing -Z
+    CHECK(InFieldOfView(bot, yaw, {0, 0, -10}, halfRad, prox));       // straight ahead
+    CHECK(!InFieldOfView(bot, yaw, {0, 0, 10}, halfRad, prox));       // directly behind
+    CHECK(InFieldOfView(bot, yaw, {5, 0, -8.66f}, halfRad, prox));    // ~30 deg off-axis
+    CHECK(!InFieldOfView(bot, yaw, {9.85f, 0, -1.74f}, halfRad, prox)); // ~80 deg: blind spot
+    CHECK(InFieldOfView(bot, yaw, {0.5f, 0, 1.0f}, halfRad, prox));   // point-blank behind: sensed
+    CHECK(!InFieldOfView(bot, yaw, {0, 0, 5.6f}, halfRad, prox));     // just beyond proximity, behind
+    // Facing sideways (yaw = +90 deg => facing +X).
+    CHECK(InFieldOfView(bot, 3.14159265f * 0.5f, {10, 0, 0}, halfRad, prox));
+    CHECK(!InFieldOfView(bot, 3.14159265f * 0.5f, {-10, 0, 0}, halfRad, prox));
+    CHECK_NEAR(CosHalfFov(180.0f), 0.0f, 1e-6f);
+    CHECK_NEAR(CosHalfFov(0.0f), 1.0f, 1e-6f);
+}
+
 int main() {
     TestMath();
     TestMap();
     TestPhysics();
+    TestBhop();
+    TestWeapons();
+    TestBotVision();
     TestProtocol();
     TestAudio();
     TestSettings();

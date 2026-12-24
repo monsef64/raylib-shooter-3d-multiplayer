@@ -17,6 +17,7 @@ inline constexpr float kCrouchMul = 0.55f;
 inline constexpr float kGravity = 22.0f;
 inline constexpr float kJumpVelocity = 8.2f;
 inline constexpr float kStepHeight = 0.55f;      // auto-step up to this (stairs)
+inline constexpr float kAirAccel = 10.0f;        // Half-Life sv_accelerate-style air accel
 
 struct PlayerBody {
     Vec3 pos;                 // feet centre

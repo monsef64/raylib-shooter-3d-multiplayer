@@ -29,8 +29,10 @@
 #include "core/audio_synth.h"
 #include "core/map.h"
 #include "core/math3d.h"
+#include "core/bot_vision.h"
 #include "core/player_physics.h"
 #include "core/protocol.h"
+#include "core/weapons.h"
 #include "net/transport.h"
 #include "net/transport_factory.h"
 #include "settings.h"
@@ -41,10 +43,10 @@ using namespace rc;
 namespace {
 
 // ---- Tunables ------------------------------------------------------------------
-constexpr int kMagSize = 30;
-constexpr float kFireInterval = 0.13f;
-constexpr float kReloadTime = 1.4f;
 constexpr float kRespawnDelay = 3.0f;
+// Bot vision cone: 130-degree field of view + point-blank proximity sense.
+constexpr float kBotHalfFovRad = 1.13446f; // 65 degrees
+constexpr float kBotProximitySense = 5.5f;
 constexpr float kStateSendInterval = 0.05f; // 20 Hz
 constexpr float kLookSens = 0.0022f;
 
@@ -107,6 +109,34 @@ void DrawBoxOriented(const Vec3 &center, float yaw, float pitch, const Vec3 &siz
     rlPopMatrix();
 }
 
+// Depth-only render texture used as the shadow map (adapted from the raylib
+// shaders_shadowmap example: an FBO with a depth texture attachment).
+RenderTexture2D LoadShadowmapRT(int width, int height) {
+    RenderTexture2D target{};
+    target.id = rlLoadFramebuffer();
+    target.texture.width = width;
+    target.texture.height = height;
+    if (target.id > 0) {
+        rlEnableFramebuffer(target.id);
+        target.depth.id = rlLoadTextureDepth(width, height, false);
+        target.depth.width = width;
+        target.depth.height = height;
+        target.depth.format = 19; // DEPTH_COMPONENT_24BIT
+        target.depth.mipmaps = 1;
+        rlFramebufferAttach(target.id, target.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+        if (!rlFramebufferComplete(target.id)) {
+            rlUnloadFramebuffer(target.id);
+            return RenderTexture2D{};
+        }
+        rlDisableFramebuffer();
+    }
+    return target;
+}
+
+void UnloadShadowmapRT(RenderTexture2D target) {
+    if (target.id > 0) rlUnloadFramebuffer(target.id);
+}
+
 // ---- Sound bank ---------------------------------------------------------------
 struct SfxBank {
     Sound shoot{};
@@ -115,6 +145,11 @@ struct SfxBank {
     Sound reload{};
     Sound empty{};
     Sound spawn{};
+    Sound pistol{};
+    Sound katana{};
+    Sound rocket{};
+    Sound explosion{};
+    Sound pickup{};
     bool ready = false;
 
     void Play(Sound s, float volume, float pitch) {
@@ -172,6 +207,11 @@ SfxBank LoadSfxBank(Settings &settings) {
     bank.reload = loadOrSynth("assets/sfx/reload.wav", GenerateReload());
     bank.empty = loadOrSynth("assets/sfx/empty.wav", GenerateEmptyClick());
     bank.spawn = loadOrSynth("assets/sfx/spawn.wav", GenerateSpawnBlip());
+    bank.pistol = loadOrSynth("assets/sfx/pistol.wav", GeneratePistolShot());
+    bank.katana = loadOrSynth("assets/sfx/katana.wav", GenerateKatanaSwing());
+    bank.rocket = loadOrSynth("assets/sfx/rocket.wav", GenerateRocketLaunch());
+    bank.explosion = loadOrSynth("assets/sfx/explosion.wav", GenerateExplosionBoom());
+    bank.pickup = loadOrSynth("assets/sfx/pickup.wav", GeneratePickupChime());
     bank.ready = IsAudioDeviceReady();
     (void)settings;
     return bank;
@@ -197,6 +237,9 @@ struct PlayerEnt {
     float hitFlash = 0.0f;
     float muzzle = 0.0f;
     bool posKnown = false; // true after first PlayerState (snap, don't glide)
+    WeaponId weapon = WeaponId::M4;
+    int rockets = 0;               // authoritative rocket count (host)
+    double rocketGateUntil = 0.0;  // host rate-limit for RPG fire
 };
 
 struct BotBrain {
@@ -207,6 +250,8 @@ struct BotBrain {
     float strafeTimer = 0.0f;
     float strafeDir = 1.0f;
     uint32_t seq = 0;
+    Vec3 lastTargetPos;       // last seen enemy position (hunt memory)
+    float memoryTimer = 0.0f; // seconds the bot remembers lastTargetPos
 };
 
 struct TracerFx {
@@ -224,6 +269,7 @@ struct Particle {
 };
 struct FeedItem { std::string text; float age = 0.0f; Color color{255, 255, 255, 255}; };
 struct ChatItem { std::string from, text; float age = 0.0f; };
+struct Toast { std::string text; int kind = 0; float age = 0.0f; float life = 4.0f; };
 
 enum class AppState { Menu, Connecting, InGame, Paused };
 
@@ -258,6 +304,7 @@ int main(int argc, char **argv) {
     if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 5);
 
     SetTraceLogLevel(LOG_WARNING);
+    SetConfigFlags(FLAG_MSAA_4X_HINT);
     InitWindow(1280, 720, "BLOCKYARD 3D - raylib Steamworks FPS");
     SetWindowMinSize(800, 500);
     SetExitKey(KEY_NULL); // we handle Esc ourselves
@@ -267,6 +314,111 @@ int main(int argc, char **argv) {
     InitAudioDevice();
     SetMasterVolume(settings.volume);
     SfxBank sfx = LoadSfxBank(settings);
+
+    // ---- Directional shadow mapping (custom shader + PCF, example-based) -------
+    // If anything fails (old GPU/driver), shadowsReady stays false and the game
+    // renders exactly as before (flat colours + blob shadows).
+    Vec3 lightDirV = Normalize(Vec3{0.35f, -1.0f, -0.35f});
+    Shader shadowShader{};
+    RenderTexture2D shadowMapRT{};
+    bool shadowsReady = false;
+    int shadowMapLoc = -1;
+    int lightVPLoc = -1;
+    {
+        static const char *kShadowVs = R"GLSL(#version 330
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+uniform mat4 mvp;
+uniform mat4 matModel;
+uniform mat4 matNormal;
+out vec3 fragPosition;
+out vec2 fragTexCoord;
+out vec4 fragColor;
+out vec3 fragNormal;
+void main()
+{
+    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    fragNormal = normalize(vec3(matNormal * vec4(vertexNormal, 1.0)));
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+)GLSL";
+        static const char *kShadowFs = R"GLSL(#version 330
+in vec3 fragPosition;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+in vec3 fragNormal;
+uniform vec4 colDiffuse;
+out vec4 finalColor;
+uniform vec3 lightDir;
+uniform vec4 lightColor;
+uniform vec4 ambient;
+uniform vec3 viewPos;
+uniform mat4 lightVP;
+uniform sampler2D shadowMap;
+uniform int shadowMapResolution;
+void main()
+{
+    vec3 base = fragColor.rgb * colDiffuse.rgb;
+    vec3 normal = normalize(fragNormal);
+    vec3 l = -lightDir;
+    float ndl = max(dot(normal, l), 0.0);
+    vec3 viewD = normalize(viewPos - fragPosition);
+    float spec = 0.0;
+    if (ndl > 0.0) spec = pow(max(0.0, dot(viewD, reflect(-l, normal))), 16.0) * 0.08;
+    vec3 lit = base * (ambient.rgb + lightColor.rgb * ndl) + spec;
+    vec4 lp = lightVP * vec4(fragPosition, 1.0);
+    lp.xyz /= lp.w;
+    lp.xyz = (lp.xyz + 1.0) / 2.0;
+    float bias = max(0.0002 * (1.0 - dot(normal, l)), 0.00002) + 0.00001;
+    int sc = 0;
+    vec2 texel = vec2(1.0 / float(shadowMapResolution));
+    for (int x = -1; x <= 1; x++)
+    {
+        for (int y = -1; y <= 1; y++)
+        {
+            float sd = texture(shadowMap, lp.xy + texel * vec2(x, y)).r;
+            if (lp.z - bias > sd) sc++;
+        }
+    }
+    float shf = float(sc) / 9.0;
+    vec3 col = mix(lit, base * ambient.rgb, shf);
+    finalColor = vec4(col, fragColor.a * colDiffuse.a);
+}
+)GLSL";
+        shadowShader = LoadShaderFromMemory(kShadowVs, kShadowFs);
+        shadowShader.locs[SHADER_LOC_VECTOR_VIEW] = GetShaderLocation(shadowShader, "viewPos");
+        float ld[3] = {lightDirV.x, lightDirV.y, lightDirV.z};
+        float lc[4] = {1.0f, 0.98f, 0.92f, 1.0f};
+        float amb[4] = {0.42f, 0.42f, 0.45f, 1.0f};
+        int shadowRes = 2048;
+        int lightDirLoc = GetShaderLocation(shadowShader, "lightDir");
+        int lightColLoc = GetShaderLocation(shadowShader, "lightColor");
+        int ambientLoc = GetShaderLocation(shadowShader, "ambient");
+        lightVPLoc = GetShaderLocation(shadowShader, "lightVP");
+        shadowMapLoc = GetShaderLocation(shadowShader, "shadowMap");
+        SetShaderValue(shadowShader, GetShaderLocation(shadowShader, "shadowMapResolution"),
+                       &shadowRes, SHADER_UNIFORM_INT);
+        // NOTE: on shader failure raylib silently falls back to its default
+        // shader, where all custom locations are -1 -- detect it that way.
+        bool shaderOk = lightDirLoc >= 0 && lightColLoc >= 0 && ambientLoc >= 0 &&
+                        lightVPLoc >= 0 && shadowMapLoc >= 0 &&
+                        shadowShader.locs[SHADER_LOC_VECTOR_VIEW] >= 0;
+        if (shaderOk) {
+            SetShaderValue(shadowShader, lightDirLoc, ld, SHADER_UNIFORM_VEC3);
+            SetShaderValue(shadowShader, lightColLoc, lc, SHADER_UNIFORM_VEC4);
+            SetShaderValue(shadowShader, ambientLoc, amb, SHADER_UNIFORM_VEC4);
+            shadowMapRT = LoadShadowmapRT(2048, 2048);
+            shadowsReady = shadowMapRT.id != 0;
+        }
+        if (!shadowsReady) {
+            UnloadShader(shadowShader);
+            shadowShader = Shader{};
+        }
+    }
 
     GameMap map = BuildBlockyardMap();
     std::mt19937 rng(static_cast<unsigned>(rand() ^ (static_cast<unsigned>(time(nullptr)))));
@@ -320,9 +472,28 @@ int main(int argc, char **argv) {
     PlayerBody localBody;
     localBody.pos = map.spawns[0];
 
-    int ammo = kMagSize;
+    // ---- Weapon inventory (local player) -----------------------------------
+    WeaponId localWeapon = WeaponId::M4;
+    int weaponAmmo[static_cast<size_t>(WeaponId::Count)] = {30, 12, 0, 0};
+    int localRockets = 0; // total rockets owned (loaded one included)
+    bool hasRpg = false;  // picked up the RPG since last death
+    float swingTimer = 0.0f;
+    double dryToastAt = -100.0;
     float fireCooldown = 0.0f;
     float reloadTimer = 0.0f;
+    auto CurDef = [&]() -> const WeaponDef & { return WeaponDefOf(localWeapon); };
+    auto CurAmmo = [&]() -> int & { return weaponAmmo[static_cast<size_t>(localWeapon)]; };
+    auto ResetLocalWeapons = [&]() {
+        localWeapon = WeaponId::M4;
+        weaponAmmo[static_cast<size_t>(WeaponId::M4)] = WeaponDefOf(WeaponId::M4).magSize;
+        weaponAmmo[static_cast<size_t>(WeaponId::Pistol)] = WeaponDefOf(WeaponId::Pistol).magSize;
+        weaponAmmo[static_cast<size_t>(WeaponId::Katana)] = 0;
+        weaponAmmo[static_cast<size_t>(WeaponId::Rpg)] = 0;
+        localRockets = 0;
+        hasRpg = false;
+        reloadTimer = 0.0f;
+        swingTimer = 0.0f;
+    };
     bool emptyClickCool = false;
     uint32_t shotSeq = 0;
     std::map<uint32_t, double> recentOwnShots;
@@ -336,6 +507,16 @@ int main(int argc, char **argv) {
     float lastDamageRelAngle = 0.0f;
     double deathAt = -100.0;
     uint32_t killerOfLocal = 0;
+
+    // ---- Rockets / RPG pickup / toasts ---------------------------------------
+    struct RocketFx { Vec3 pos, vel; float age = 0.0f; };
+    std::map<uint64_t, RocketFx> rocketsFx; // visuals (key: ownerId<<32 | seq)
+    struct HostRocket { uint32_t ownerId = 0, seq = 0; Vec3 pos, vel; float age = 0.0f; bool alive = true; };
+    std::vector<HostRocket> hostRockets; // host-authoritative rockets
+    bool rpgAvailable = true;
+    double rpgRespawnAt = -1.0;
+    float shakeAmp = 0.0f;
+    std::vector<Toast> toasts;
 
     std::vector<TracerFx> tracers;
     std::vector<Particle> particles;
@@ -378,9 +559,14 @@ int main(int argc, char **argv) {
         recentOwnShots.clear();
         shotSeq = 0;
         nextId = 2;
-        ammo = kMagSize;
+        ResetLocalWeapons();
         fireCooldown = 0.0f;
-        reloadTimer = 0.0f;
+        rocketsFx.clear();
+        hostRockets.clear();
+        rpgAvailable = true;
+        rpgRespawnAt = -1.0;
+        toasts.clear();
+        shakeAmp = 0.0f;
         recoil = 0.0f;
         muzzleTimer = 0.0f;
         hitmarkTimer = 0.0f;
@@ -431,13 +617,44 @@ int main(int argc, char **argv) {
         if (chatLog.size() > 32) chatLog.erase(chatLog.begin());
     };
 
+    // Toast notifications: kind 0 info, 1 success, 2 warning, 3 error.
+    auto AddToast = [&](const std::string &text, int kind) {
+        Toast t;
+        t.text = text;
+        t.kind = kind;
+        t.life = kind == 3 ? 5.0f : 4.0f;
+        toasts.push_back(std::move(t));
+        if (toasts.size() > 4) toasts.erase(toasts.begin());
+    };
+
+    auto SwitchWeapon = [&](WeaponId w) {
+        if (w == localWeapon) return;
+        if (w == WeaponId::Rpg && !hasRpg) return;
+        localWeapon = w;
+        reloadTimer = 0.0f;
+        swingTimer = 0.0f;
+        if (isHost) {
+            if (PlayerEnt *me = LocalEnt()) {
+                me->weapon = w;
+                if (!offline)
+                    transport->Broadcast(MakeWeaponSync(
+                        localId, static_cast<uint8_t>(w),
+                        static_cast<uint8_t>(std::min(me->rockets, 255))));
+            }
+        } else if (!offline) {
+            transport->SendToHost(MakeWeaponSync(
+                localId, static_cast<uint8_t>(w),
+                static_cast<uint8_t>(std::min(localRockets, 255))));
+        }
+    };
+
     // Forward declarations via std::function for mutually recursive host logic.
     struct ShotResult {
         Vec3 endPoint;
         uint32_t victimId = 0;
         bool hitPlayer = false;
     };
-    std::function<ShotResult(uint32_t, const Vec3 &, const Vec3 &, uint32_t)> hostValidateShot;
+    std::function<ShotResult(uint32_t, const Vec3 &, const Vec3 &, uint32_t, WeaponId)> hostValidateShot;
     std::function<void(PlayerEnt *, uint32_t, uint32_t, uint32_t)> applyDamageHost;
     std::function<void(uint32_t, const Vec3 &)> hostRespawnEnt;
 
@@ -454,17 +671,20 @@ int main(int argc, char **argv) {
         e->health = 100;
         e->alive = true;
         e->respawnAt = -1.0;
+        // Death costs you the RPG (it goes back to the centre pickup cycle).
+        e->rockets = 0;
+        if (e->weapon == WeaponId::Rpg) e->weapon = WeaponId::M4;
         if (id == localId) {
             localBody.pos = pos;
             localBody.vel = {0, 0, 0};
-            ammo = kMagSize;
-            reloadTimer = 0.0f;
+            ResetLocalWeapons();
             deathAt = -100.0;
             if (IsAudioDeviceReady()) sfx.Play(sfx.spawn, settings.volume, 1.0f);
         }
         if (!offline) {
             transport->Broadcast(MakeRespawn(id, pos, 100));
             BroadcastHealthSync(*e);
+            transport->Broadcast(MakeWeaponSync(id, static_cast<uint8_t>(e->weapon), 0));
         }
     };
 
@@ -490,7 +710,10 @@ int main(int argc, char **argv) {
             }
             std::string kName = killer ? killer->name : "?";
             AddFeed(kName + "  >  " + victim->name, Color{255, 190, 120, 255});
-            if (victim->id == localId) deathAt = now;
+            if (victim->id == localId) {
+                deathAt = now;
+                if (hasRpg) AddToast("You dropped the RPG - grab it again at the centre.", 2);
+            }
         } else if (!offline) {
             BroadcastHealthSync(*victim);
         }
@@ -517,8 +740,9 @@ int main(int argc, char **argv) {
     };
 
     hostValidateShot = [&](uint32_t shooterId, const Vec3 &originIn, const Vec3 &dirIn,
-                           uint32_t seq) -> ShotResult {
+                           uint32_t seq, WeaponId weaponIn) -> ShotResult {
         ShotResult result;
+        const WeaponDef &def = WeaponDefOf(weaponIn);
         PlayerEnt *shooter = EntOf(shooterId);
         if (!shooter || !shooter->alive) return result;
         Vec3 eye = shooterId == localId ? localBody.Eye() : shooter->body.Eye();
@@ -527,8 +751,8 @@ int main(int argc, char **argv) {
         Vec3 dir = Normalize(dirIn);
         if (LengthSq(dir) < 0.5f) return result;
 
-        RayHit worldHit = RaycastMap(map, origin, dir, kShotRange);
-        float bestT = worldHit.hit ? worldHit.t : kShotRange;
+        RayHit worldHit = RaycastMap(map, origin, dir, def.range);
+        float bestT = worldHit.hit ? worldHit.t : def.range;
         PlayerEnt *victim = nullptr;
         bool headshot = false;
         Vec3 hitPoint = origin + dir * bestT;
@@ -555,15 +779,171 @@ int main(int argc, char **argv) {
         result.victimId = victim ? victim->id : 0;
         result.hitPlayer = victim != nullptr;
 
-        if (!offline) {
+        if (!offline && def.hitscan) {
             Vec3 from = origin + dir * 0.7f;
             transport->Broadcast(MakeTracer(shooterId, seq, from, endPoint, victim != nullptr));
         }
         if (victim) {
-            uint32_t dmg = headshot ? kHeadshotDamage : kBaseDamage;
-            applyDamageHost(victim, shooterId, dmg, seq);
+            uint32_t dmg = headshot ? def.headshotDamage : def.damage;
+            if (dmg > 0) applyDamageHost(victim, shooterId, dmg, seq);
         }
         return result;
+    };
+
+    // ---- Rockets (host-authoritative) ------------------------------------------
+    auto EraseNearestRocketVisual = [&](const Vec3 &at, float maxDist) {
+        uint64_t bestKey = 0;
+        float bestD = maxDist;
+        bool found = false;
+        for (auto &kv : rocketsFx) {
+            float d = Length(kv.second.pos - at);
+            if (d < bestD) { bestD = d; bestKey = kv.first; found = true; }
+        }
+        if (found) rocketsFx.erase(bestKey);
+        return found;
+    };
+
+    auto ClientExplodeFx = [&](const Vec3 &at) {
+        SpawnParticles(at, Color{255, 150, 60, 255}, 26, 7.0f, 0.16f);
+        SpawnParticles(at, Color{255, 220, 140, 255}, 14, 4.0f, 0.12f);
+        SpawnParticles(at, Color{90, 88, 84, 255}, 12, 2.5f, 0.2f);
+    };
+
+    // Host-authoritative explosion: splash damage (+self-damage and knockback
+    // for rocket jumps), then broadcast so remote clients play FX/sound.
+    auto ExplodeRocketAt = [&](const Vec3 &at, uint32_t ownerId) {
+        ClientExplodeFx(at);
+        EraseNearestRocketVisual(at, 3.0f);
+        float localD = Length((localBody.pos + Vec3{0, 1.1f, 0}) - at);
+        if (IsAudioDeviceReady()) {
+            float vol = ClampF(16.0f / (16.0f + localD), 0.04f, 1.0f);
+            sfx.Play(sfx.explosion, settings.volume * vol, 1.0f);
+        }
+        if (localD < 13.0f) shakeAmp = std::max(shakeAmp, (1.0f - localD / 13.0f) * 0.5f);
+        if (!offline) transport->Broadcast(MakeExplosion(at));
+        for (auto &kv : ents) {
+            PlayerEnt &victim = kv.second;
+            if (!victim.alive) continue;
+            Vec3 feet = victim.id == localId ? localBody.pos : victim.body.pos;
+            Vec3 chest = feet + Vec3{0, 1.1f, 0};
+            float d = Length(chest - at);
+            if (d >= kRocketSplashRadius) continue;
+            float fall = 1.0f - d / kRocketSplashRadius;
+            float dmgF = kRocketMaxDamage * fall;
+            Vec3 toV = chest - at;
+            if (d > 0.01f) {
+                RayHit wall = RaycastMap(map, at, toV / d, d);
+                if (wall.hit && wall.t < d - 0.6f) dmgF *= 0.3f; // cover absorbs blast
+            }
+            Vec3 push = d > 0.01f ? (toV / d) : Vec3{0, 1, 0};
+            Vec3 kb = push * (16.0f * fall) + Vec3{0, 9.0f * fall, 0};
+            victim.body.vel += kb;
+            if (victim.id == localId) localBody.vel += kb;
+            uint32_t dmg = static_cast<uint32_t>(std::max(1.0f, dmgF));
+            applyDamageHost(&victim, ownerId, dmg, 0);
+        }
+    };
+
+    auto StepHostRockets = [&](float dt) {
+        for (HostRocket &r : hostRockets) {
+            if (!r.alive) continue;
+            r.age += dt;
+            Vec3 prev = r.pos;
+            r.pos += r.vel * dt;
+            bool boom = false;
+            Vec3 boomAt = r.pos;
+            Vec3 step = r.pos - prev;
+            float stepLen = Length(step);
+            if (stepLen > 0.001f) {
+                RayHit wh = RaycastMap(map, prev, step / stepLen, stepLen + 0.05f);
+                if (wh.hit) { boom = true; boomAt = wh.point; }
+            }
+            if (!boom) {
+                for (auto &kv : ents) {
+                    PlayerEnt &e = kv.second;
+                    if (!e.alive) continue;
+                    if (e.id == r.ownerId && r.age < 0.25f) continue; // launch grace
+                    Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
+                    Vec3 chest = feet + Vec3{0, 1.05f, 0};
+                    float len2 = LengthSq(step);
+                    float tt = len2 > 1e-8f ? ClampF(Dot(chest - prev, step) / len2, 0.0f, 1.0f) : 0.0f;
+                    Vec3 closest = prev + step * tt;
+                    if (Length(chest - closest) < 0.95f) { boom = true; boomAt = closest; break; }
+                }
+            }
+            if (r.age > 4.0f) { boom = true; boomAt = r.pos; }
+            r.pos = boomAt;
+            if (boom) {
+                r.alive = false;
+                ExplodeRocketAt(boomAt, r.ownerId);
+            }
+        }
+    };
+
+    auto SpawnHostRocket = [&](uint32_t ownerId, uint32_t seq) {
+        PlayerEnt *owner = EntOf(ownerId);
+        if (!owner || !owner->alive) return;
+        if (owner->rockets <= 0) return;
+        if (now < owner->rocketGateUntil) return;
+        owner->rocketGateUntil = now + 0.5;
+        owner->rockets--;
+        Vec3 dir = ForwardFromYawPitch(owner->body.yaw, owner->body.pitch);
+        Vec3 right = RightFromYaw(owner->body.yaw);
+        HostRocket r;
+        r.ownerId = ownerId;
+        r.seq = seq;
+        r.pos = owner->body.Eye() + dir * 0.9f + right * 0.22f;
+        r.vel = dir * kRocketSpeed;
+        r.age = 0.0f;
+        r.alive = true;
+        hostRockets.push_back(r);
+        if (!offline) {
+            transport->Broadcast(MakeRocketState(ownerId, seq, r.pos, r.vel, true));
+            transport->Broadcast(MakeWeaponSync(
+                ownerId, static_cast<uint8_t>(WeaponId::Rpg),
+                static_cast<uint8_t>(std::min(owner->rockets, 255))));
+        }
+        if (ownerId == localId) localRockets = owner->rockets;
+    };
+
+    // RPG pickup at the centre platform: first living player to touch it
+    // gets 3 rockets; it respawns 20 s later.
+    auto HostPickupCheck = [&]() {
+        if (rpgAvailable) {
+            for (auto &kv : ents) {
+                PlayerEnt &e = kv.second;
+                if (!e.alive) continue;
+                Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
+                float dx = feet.x - kRpgPickupPos.x;
+                float dz = feet.z - kRpgPickupPos.z;
+                float dy = std::abs(feet.y - kRpgPickupPos.y);
+                if (dx * dx + dz * dz < 1.7f * 1.7f && dy < 2.2f) {
+                    e.rockets = kRpgRocketsOnPickup;
+                    e.weapon = WeaponId::Rpg;
+                    rpgAvailable = false;
+                    rpgRespawnAt = now + kRpgPickupRespawnSeconds;
+                    if (!offline) {
+                        transport->Broadcast(MakePickupSync(false));
+                        transport->Broadcast(MakeWeaponSync(
+                            e.id, static_cast<uint8_t>(WeaponId::Rpg),
+                            static_cast<uint8_t>(kRpgRocketsOnPickup)));
+                    }
+                    if (e.id == localId) {
+                        hasRpg = true;
+                        localRockets = e.rockets;
+                        SwitchWeapon(WeaponId::Rpg);
+                        AddToast("RPG acquired! Point and click.", 1);
+                        if (IsAudioDeviceReady()) sfx.Play(sfx.pickup, settings.volume, 1.0f);
+                    }
+                    break;
+                }
+            }
+        } else if (rpgRespawnAt > 0.0 && now >= rpgRespawnAt) {
+            rpgAvailable = true;
+            rpgRespawnAt = -1.0;
+            if (!offline) transport->Broadcast(MakePickupSync(true));
+            if (!hasRpg) AddToast("The RPG is back at the centre!", 0);
+        }
     };
 
     auto CreateBot = [&](int i) {
@@ -656,7 +1036,10 @@ int main(int argc, char **argv) {
         offline = false;
         state = AppState::Menu;
         EnableCursor();
-        if (!reason.empty()) statusLine = reason;
+        if (!reason.empty()) {
+            statusLine = reason;
+            AddToast(reason, 2);
+        }
     };
 
     auto HandleHostLeave = [&](uint32_t id) {
@@ -675,42 +1058,76 @@ int main(int argc, char **argv) {
 
     // ---- Shooting ---------------------------------------------------------------
     auto FireShot = [&]() {
+        const WeaponDef &def = CurDef();
         shotSeq++;
-        ammo--;
-        fireCooldown = kFireInterval;
-        recoil = 1.0f;
-        muzzleTimer = 0.055f;
-        if (IsAudioDeviceReady()) sfx.Play(sfx.shoot, settings.volume, 1.0f);
+        if (def.magSize > 0) CurAmmo()--;
+        fireCooldown = def.fireInterval;
+        recoil = std::min(1.0f, recoil + (localWeapon == WeaponId::Pistol ? 0.75f : 1.0f));
+        muzzleTimer = def.hitscan ? 0.055f : 0.0f;
+        if (localWeapon == WeaponId::Katana) swingTimer = def.fireInterval;
+        if (IsAudioDeviceReady()) {
+            if (localWeapon == WeaponId::Pistol) sfx.Play(sfx.pistol, settings.volume, 1.0f);
+            else if (localWeapon == WeaponId::Katana) sfx.Play(sfx.katana, settings.volume, 1.0f);
+            else sfx.Play(sfx.shoot, settings.volume, 1.0f);
+        }
         recentOwnShots[shotSeq] = now;
 
         Vec3 eye = localBody.Eye();
         Vec3 dir = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
         float hSpeed = std::sqrt(localBody.vel.x * localBody.vel.x + localBody.vel.z * localBody.vel.z);
-        float spread = 0.005f + hSpeed * 0.0012f + (!localBody.grounded ? 0.012f : 0.0f) -
+        float spread = def.baseSpread + hSpeed * 0.0012f + (!localBody.grounded ? 0.012f : 0.0f) -
                        (localBody.crouch ? 0.002f : 0.0f);
+        if (spread < 0.0f) spread = 0.0f;
         std::uniform_real_distribution<float> sd(-1.0f, 1.0f);
         Vec3 right = RightFromYaw(localBody.yaw);
         Vec3 upTrue = Normalize(Cross(right, dir));
         dir = Normalize(dir + right * (sd(rng) * spread) + upTrue * (sd(rng) * spread));
 
-        Vec3 muzzle = eye + dir * 0.55f + right * 0.16f - upTrue * 0.14f;
-        RayHit predicted = RaycastMap(map, eye, dir, kShotRange);
-        Vec3 predEnd = predicted.hit ? predicted.point : eye + dir * 60.0f;
-        tracers.push_back({muzzle, predEnd, localId, 0.09f, 0.09f, Color{255, 225, 140, 255}});
+        if (def.hitscan) {
+            Vec3 muzzle = eye + dir * 0.55f + right * 0.16f - upTrue * 0.14f;
+            RayHit predicted = RaycastMap(map, eye, dir, def.range);
+            Vec3 predEnd = predicted.hit ? predicted.point : eye + dir * 60.0f;
+            tracers.push_back({muzzle, predEnd, localId, 0.09f, 0.09f, Color{255, 225, 140, 255}});
+        }
 
         if (isHost) {
-            ShotResult r = hostValidateShot(localId, eye, dir, shotSeq);
+            ShotResult r = hostValidateShot(localId, eye, dir, shotSeq, localWeapon);
             if (r.hitPlayer) {
                 SpawnParticles(r.endPoint, Color{220, 60, 50, 255}, 10, 3.0f, 0.07f);
-            } else {
+            } else if (def.hitscan) {
                 SpawnParticles(r.endPoint, Color{210, 200, 170, 255}, 5, 1.6f, 0.05f);
             }
         } else if (!offline) {
-            transport->SendToHost(MakeShot(localId, shotSeq, eye, dir));
+            transport->SendToHost(MakeShot(localId, shotSeq, eye, dir,
+                                           static_cast<uint8_t>(localWeapon)));
         }
-        if (ammo <= 0) {
-            reloadTimer = kReloadTime;
+        if (def.magSize > 0 && CurAmmo() <= 0) {
+            reloadTimer = def.reloadTime;
             if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+        }
+    };
+
+    // RPG: predicted visual locally, authoritative rocket on the host.
+    auto FireRocket = [&]() {
+        shotSeq++;
+        fireCooldown = WeaponDefOf(WeaponId::Rpg).fireInterval;
+        recoil = 1.3f;
+        muzzleTimer = 0.09f;
+        if (IsAudioDeviceReady()) sfx.Play(sfx.rocket, settings.volume, 1.0f);
+        recentOwnShots[shotSeq] = now;
+        Vec3 eye = localBody.Eye();
+        Vec3 dir = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
+        Vec3 right = RightFromYaw(localBody.yaw);
+        RocketFx fx;
+        fx.pos = eye + dir * 0.9f + right * 0.22f;
+        fx.vel = dir * kRocketSpeed;
+        fx.age = 0.0f;
+        rocketsFx[((static_cast<uint64_t>(localId) << 32) | shotSeq)] = fx;
+        if (isHost) {
+            SpawnHostRocket(localId, shotSeq); // decrements + mirrors localRockets
+        } else if (!offline) {
+            localRockets = std::max(0, localRockets - 1); // prediction; host syncs back
+            transport->SendToHost(MakeRocketFire(localId, shotSeq));
         }
     };
 
@@ -757,6 +1174,14 @@ int main(int argc, char **argv) {
                     transport->SendToPeer(msg.peer, MakeHealthSync(o.id, o.name, o.health, o.kills,
                                                                    o.deaths, o.alive));
                 }
+                transport->SendToPeer(msg.peer, MakePickupSync(rpgAvailable));
+                for (auto &kv2 : ents) {
+                    const PlayerEnt &o = kv2.second;
+                    if (o.weapon != WeaponId::M4 || o.rockets > 0)
+                        transport->SendToPeer(msg.peer, MakeWeaponSync(
+                            o.id, static_cast<uint8_t>(o.weapon),
+                            static_cast<uint8_t>(std::min(o.rockets, 255))));
+                }
                 BroadcastHealthSync(e);
                 transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
                 AddFeed(name + " joined", Color{170, 230, 170, 255});
@@ -784,7 +1209,32 @@ int main(int argc, char **argv) {
                 if (it == peerToId.end()) break;
                 ShotMsg shot;
                 if (!ParseShot(msg.data, shot)) break;
-                hostValidateShot(it->second, shot.origin, shot.dir, shot.seq);
+                WeaponId w = shot.weapon < static_cast<uint8_t>(WeaponId::Count)
+                                 ? static_cast<WeaponId>(shot.weapon)
+                                 : WeaponId::M4;
+                hostValidateShot(it->second, shot.origin, shot.dir, shot.seq, w);
+                break;
+            }
+            case Pkt::RocketFire: {
+                auto it = peerToId.find(msg.peer);
+                if (it == peerToId.end()) break;
+                RocketFireMsg rf;
+                if (!ParseRocketFire(msg.data, rf)) break;
+                SpawnHostRocket(it->second, rf.seq);
+                break;
+            }
+            case Pkt::WeaponSync: {
+                // Client reports its current weapon (cosmetic sync for others).
+                auto it = peerToId.find(msg.peer);
+                if (it == peerToId.end()) break;
+                WeaponSyncMsg ws;
+                if (!ParseWeaponSync(msg.data, ws)) break;
+                PlayerEnt *e = EntOf(it->second);
+                if (e && ws.weapon < static_cast<uint8_t>(WeaponId::Count)) {
+                    e->weapon = static_cast<WeaponId>(ws.weapon);
+                    if (!offline)
+                        transport->Broadcast(MakeWeaponSync(e->id, ws.weapon, ws.rockets), msg.peer);
+                }
                 break;
             }
             case Pkt::Chat: {
@@ -837,6 +1287,7 @@ int main(int argc, char **argv) {
             state = AppState::InGame;
             DisableCursor();
             AddFeed("Connected! Good luck.", Color{170, 230, 170, 255});
+            AddToast("Connected! Good luck.", 1);
             break;
         }
         case Pkt::PlayerState: {
@@ -931,7 +1382,10 @@ int main(int argc, char **argv) {
             AddFeed((killer ? killer->name : std::string("?")) + "  >  " +
                         (victim ? victim->name : std::string("?")),
                     Color{255, 190, 120, 255});
-            if (d.victimId == localId) deathAt = now;
+            if (d.victimId == localId) {
+                deathAt = now;
+                if (hasRpg) AddToast("You dropped the RPG - grab it again at the centre.", 2);
+            }
             if (d.killerId == localId && d.victimId != localId) {
                 killmarkTimer = 0.6f;
                 if (IsAudioDeviceReady()) sfx.Play(sfx.kill, settings.volume, 1.0f);
@@ -949,8 +1403,7 @@ int main(int argc, char **argv) {
                 }
                 localBody.pos = rs.pos;
                 localBody.vel = {0, 0, 0};
-                ammo = kMagSize;
-                reloadTimer = 0.0f;
+                ResetLocalWeapons();
                 deathAt = -100.0;
                 if (PlayerEnt *me = EntOf(localId)) {
                     me->health = rs.health;
@@ -1008,6 +1461,68 @@ int main(int argc, char **argv) {
                 me->pingMs = static_cast<int>((now - pingSentAt) * 1000.0);
             break;
         }
+        case Pkt::RocketState: {
+            RocketStateMsg rs;
+            if (!ParseRocketState(msg.data, rs)) break;
+            uint64_t key = (static_cast<uint64_t>(rs.ownerId) << 32) | rs.seq;
+            if (rs.alive) {
+                RocketFx &fx = rocketsFx[key];
+                fx.pos = rs.pos;
+                fx.vel = rs.vel;
+                fx.age = 0.0f;
+            } else {
+                rocketsFx.erase(key); // Explosion packet plays the FX
+            }
+            break;
+        }
+        case Pkt::Explosion: {
+            ExplosionMsg ex;
+            if (!ParseExplosion(msg.data, ex)) break;
+            ClientExplodeFx(ex.pos);
+            EraseNearestRocketVisual(ex.pos, 3.0f);
+            Vec3 chest = localBody.pos + Vec3{0, 1.1f, 0};
+            float d = Length(chest - ex.pos);
+            if (IsAudioDeviceReady()) {
+                float vol = ClampF(16.0f / (16.0f + d), 0.04f, 1.0f);
+                sfx.Play(sfx.explosion, settings.volume * vol, 1.0f);
+            }
+            if (d < 13.0f) shakeAmp = std::max(shakeAmp, (1.0f - d / 13.0f) * 0.5f);
+            PlayerEnt *me = LocalEnt();
+            if (me && me->alive && d < kRocketSplashRadius && d > 0.01f) {
+                float fall = 1.0f - d / kRocketSplashRadius;
+                Vec3 push = (chest - ex.pos) / d;
+                localBody.vel += push * (16.0f * fall) + Vec3{0, 9.0f * fall, 0};
+            }
+            break;
+        }
+        case Pkt::PickupSync: {
+            PickupSyncMsg ps;
+            if (!ParsePickupSync(msg.data, ps)) break;
+            if (ps.available && !rpgAvailable && !hasRpg)
+                AddToast("The RPG is back at the centre!", 0);
+            rpgAvailable = ps.available;
+            break;
+        }
+        case Pkt::WeaponSync: {
+            WeaponSyncMsg ws;
+            if (!ParseWeaponSync(msg.data, ws)) break;
+            if (ws.weapon >= static_cast<uint8_t>(WeaponId::Count)) break;
+            PlayerEnt *e = EntOf(ws.playerId);
+            if (e) {
+                e->weapon = static_cast<WeaponId>(ws.weapon);
+                e->rockets = ws.rockets;
+            }
+            if (ws.playerId == localId) {
+                localRockets = ws.rockets;
+                if (ws.weapon == static_cast<uint8_t>(WeaponId::Rpg) && !hasRpg) {
+                    hasRpg = true;
+                    SwitchWeapon(WeaponId::Rpg);
+                    AddToast("RPG acquired! Point and click.", 1);
+                    if (IsAudioDeviceReady()) sfx.Play(sfx.pickup, settings.volume, 1.0f);
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -1027,7 +1542,9 @@ int main(int argc, char **argv) {
                 brain.strafeDir = (rng() % 2) ? 1.0f : -1.0f;
             }
 
-            // Nearest living opponent with line of sight.
+            // Nearest living opponent inside the bot's vision cone with
+            // line of sight. Anyone behind the bot stays unseen (unless
+            // point-blank): bots have eyes, not wallhacks.
             PlayerEnt *target = nullptr;
             float bestDist = 1e9f;
             bool visible = false;
@@ -1036,20 +1553,27 @@ int main(int argc, char **argv) {
                 if (o.id == ent->id || !o.alive) continue;
                 Vec3 oPos = o.id == localId ? localBody.pos : o.body.pos;
                 float d = Length(oPos - ent->body.pos);
-                if (d < bestDist) {
-                    Vec3 eye = ent->body.Eye();
-                    Vec3 chest = oPos + Vec3{0, 1.25f, 0};
-                    Vec3 to = chest - eye;
-                    float dist = Length(to);
-                    if (dist > 0.001f) {
-                        RayHit wh = RaycastMap(map, eye, Normalize(to), dist);
-                        if (!wh.hit || wh.t > dist - 0.6f) {
-                            target = &o;
-                            bestDist = d;
-                            visible = true;
-                        }
-                    }
+                if (d >= bestDist) continue;
+                if (!InFieldOfView(ent->body.pos, ent->body.yaw, oPos, kBotHalfFovRad,
+                                   kBotProximitySense))
+                    continue;
+                Vec3 eye = ent->body.Eye();
+                Vec3 chest = oPos + Vec3{0, 1.25f, 0};
+                Vec3 to = chest - eye;
+                float dist = Length(to);
+                if (dist <= 0.001f) continue;
+                RayHit wh = RaycastMap(map, eye, Normalize(to), dist);
+                if (!wh.hit || wh.t > dist - 0.6f) {
+                    target = &o;
+                    bestDist = d;
+                    visible = true;
                 }
+            }
+            if (target && visible) {
+                brain.lastTargetPos = target->id == localId ? localBody.pos : target->body.pos;
+                brain.memoryTimer = 2.0f;
+            } else {
+                brain.memoryTimer = std::max(0.0f, brain.memoryTimer - dt);
             }
 
             MoveInput input;
@@ -1078,9 +1602,10 @@ int main(int argc, char **argv) {
                     float err = ClampF(dist * 0.0016f, 0.010f, 0.055f);
                     aim = Normalize(aim + Vec3{coneDist(rng) * err, coneDist(rng) * err * 0.6f,
                                                coneDist(rng) * err});
-                    hostValidateShot(ent->id, eye, aim, brain.seq);
+                    hostValidateShot(ent->id, eye, aim, brain.seq, WeaponId::M4);
                 }
             } else {
+                if (brain.memoryTimer > 0.0f) brain.waypoint = brain.lastTargetPos; // hunt last seen
                 Vec3 delta = brain.waypoint - ent->body.pos;
                 float wpDist = std::sqrt(delta.x * delta.x + delta.z * delta.z);
                 if (brain.thinkTimer <= 0.0f || wpDist < 2.0f) {
@@ -1111,13 +1636,19 @@ int main(int argc, char **argv) {
     } else if (cli.host) {
         std::string err;
         StartHostGame(displayName + "'s server", settings.bots, err);
-        if (!err.empty() && state == AppState::Menu) statusLine = err;
+        if (!err.empty() && state == AppState::Menu) {
+            statusLine = err;
+            AddToast(err, 3);
+        }
     } else if (!cli.connect.empty()) {
         DiscoveredServer s;
         s.address = cli.connect;
         s.name = "Manual server";
         std::string err;
-        if (!StartClientGame(s, err) && !err.empty()) statusLine = err;
+        if (!StartClientGame(s, err) && !err.empty()) {
+            statusLine = err;
+            AddToast(err, 3);
+        }
     }
 
     // ---- Main loop ------------------------------------------------------------------
@@ -1140,7 +1671,10 @@ int main(int argc, char **argv) {
                 s.name = "Steam lobby";
                 std::string err;
                 StartClientGame(s, err);
-                if (!err.empty()) statusLine = err;
+                if (!err.empty()) {
+                    statusLine = err;
+                    AddToast(err, 3);
+                }
             }
         }
 
@@ -1186,7 +1720,11 @@ int main(int argc, char **argv) {
             localEnt->renderPos = localBody.pos;
             localEnt->renderYaw = localBody.yaw;
 
-            if (!paused) SimulateBots(dt);
+            if (!paused) {
+                SimulateBots(dt);
+                StepHostRockets(dt);
+                HostPickupCheck();
+            }
 
             // Respawn timers.
             for (auto &kv : ents) {
@@ -1210,6 +1748,12 @@ int main(int argc, char **argv) {
                     transport->Broadcast(MakePlayerState(e.id, e.body.pos, e.body.vel, e.body.yaw,
                                                          e.body.pitch, flags));
                 }
+                for (auto &r : hostRockets) {
+                    transport->Broadcast(MakeRocketState(r.ownerId, r.seq, r.pos, r.vel, r.alive));
+                }
+                hostRockets.erase(std::remove_if(hostRockets.begin(), hostRockets.end(),
+                                                 [](const HostRocket &r) { return !r.alive; }),
+                                  hostRockets.end());
             }
 
             // Sweep disconnected clients (steam close / LAN silence / explicit detection).
@@ -1325,32 +1869,67 @@ int main(int argc, char **argv) {
                 StepBody(localBody, input, dt, map);
             }
 
-            // Weapon timers.
+            // Weapon timers + switching + firing.
             fireCooldown -= dt;
+            swingTimer = std::max(0.0f, swingTimer - dt);
             if (reloadTimer > 0.0f) {
                 reloadTimer -= dt;
                 if (reloadTimer <= 0.0f) {
-                    ammo = kMagSize;
+                    const WeaponDef &rd = CurDef();
+                    if (rd.magSize > 0) CurAmmo() = rd.magSize;
                     reloadTimer = 0.0f;
                 }
             }
-            if (IsKeyPressed(KEY_R) && reloadTimer <= 0.0f && ammo < kMagSize && localAlive &&
-                !chatting) {
-                reloadTimer = kReloadTime;
-                if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+            if (localAlive && !chatting) {
+                if (IsKeyPressed(KEY_ONE)) SwitchWeapon(WeaponId::M4);
+                else if (IsKeyPressed(KEY_TWO)) SwitchWeapon(WeaponId::Pistol);
+                else if (IsKeyPressed(KEY_THREE)) SwitchWeapon(WeaponId::Katana);
+                else if (IsKeyPressed(KEY_FOUR)) SwitchWeapon(WeaponId::Rpg);
+                float wheel = GetMouseWheelMove();
+                if (wheel != 0.0f) {
+                    WeaponId owned[4] = {WeaponId::M4, WeaponId::Pistol, WeaponId::Katana,
+                                         WeaponId::Rpg};
+                    int count = hasRpg ? 4 : 3;
+                    int cur = 0;
+                    for (int i = 0; i < count; i++)
+                        if (owned[i] == localWeapon) cur = i;
+                    int nxt = wheel > 0.0f ? (cur + 1) % count : (cur + count - 1) % count;
+                    SwitchWeapon(owned[nxt]);
+                }
             }
-            bool firing = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden() && localAlive &&
-                          !chatting && reloadTimer <= 0.0f;
-            if (firing && fireCooldown <= 0.0f) {
-                if (ammo > 0) {
-                    FireShot();
-                    emptyClickCool = false;
-                } else if (!emptyClickCool) {
-                    emptyClickCool = true;
-                    fireCooldown = 0.3f;
-                    if (IsAudioDeviceReady()) sfx.Play(sfx.empty, settings.volume, 1.0f);
-                    reloadTimer = kReloadTime;
+            {
+                const WeaponDef &def = CurDef();
+                if (IsKeyPressed(KEY_R) && reloadTimer <= 0.0f && def.magSize > 0 &&
+                    CurAmmo() < def.magSize && localAlive && !chatting) {
+                    reloadTimer = def.reloadTime;
                     if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+                }
+                bool firing = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden() &&
+                              localAlive && !chatting && reloadTimer <= 0.0f;
+                if (firing && fireCooldown <= 0.0f) {
+                    if (localWeapon == WeaponId::Rpg) {
+                        if (localRockets > 0) {
+                            FireRocket();
+                            emptyClickCool = false;
+                        } else if (!emptyClickCool) {
+                            emptyClickCool = true;
+                            fireCooldown = 0.3f;
+                            if (IsAudioDeviceReady()) sfx.Play(sfx.empty, settings.volume, 1.0f);
+                            if (now - dryToastAt > 3.0) {
+                                dryToastAt = now;
+                                AddToast("No rockets left! The RPG respawns at the centre.", 2);
+                            }
+                        }
+                    } else if (def.magSize == 0 || CurAmmo() > 0) {
+                        FireShot();
+                        emptyClickCool = false;
+                    } else if (!emptyClickCool) {
+                        emptyClickCool = true;
+                        fireCooldown = 0.3f;
+                        if (IsAudioDeviceReady()) sfx.Play(sfx.empty, settings.volume, 1.0f);
+                        reloadTimer = def.reloadTime;
+                        if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
+                    }
                 }
             }
         }
@@ -1387,6 +1966,30 @@ int main(int argc, char **argv) {
             if (now - it->second > 2.0) it = recentOwnShots.erase(it);
             else ++it;
         }
+        // Client rocket visuals: dead-reckoning between host updates + smoke.
+        for (auto &kv : rocketsFx) {
+            RocketFx &r = kv.second;
+            r.pos += r.vel * dt;
+            r.age += dt;
+            if (particles.size() < 380) {
+                Particle sm;
+                sm.pos = r.pos;
+                sm.vel = Vec3{0, 0.4f, 0};
+                sm.life = sm.maxLife = 0.5f;
+                sm.color = Color{150, 148, 145, 255};
+                sm.size = 0.14f;
+                particles.push_back(sm);
+            }
+        }
+        for (auto it = rocketsFx.begin(); it != rocketsFx.end();) {
+            if (it->second.age > 5.0f) it = rocketsFx.erase(it);
+            else ++it;
+        }
+        shakeAmp = std::max(0.0f, shakeAmp - dt * 1.8f);
+        for (auto &t : toasts) t.age += dt;
+        toasts.erase(std::remove_if(toasts.begin(), toasts.end(),
+                                    [](const Toast &t) { return t.age > t.life; }),
+                     toasts.end());
         // Remote smoothing + per-ent fx timers.
         for (auto &kv : ents) {
             PlayerEnt &e = kv.second;
@@ -1416,6 +2019,7 @@ int main(int argc, char **argv) {
         // ================================================================
         float sw = static_cast<float>(GetScreenWidth());
         float sh = static_cast<float>(GetScreenHeight());
+        float H = map.halfSize;
         Camera3D cam{};
         cam.fovy = 75.0f;
         Vec3 camPos;
@@ -1439,14 +2043,20 @@ int main(int argc, char **argv) {
         Vec3 camRight = Normalize(Cross(camFwd, Vec3{0, 1, 0}));
         if (LengthSq(camRight) < 0.01f) camRight = {1, 0, 0};
         Vec3 camUp = Normalize(Cross(camRight, camFwd));
+        if (shakeAmp > 0.001f) {
+            float sox = (static_cast<float>(rand()) / RAND_MAX - 0.5f) * shakeAmp;
+            float soy = (static_cast<float>(rand()) / RAND_MAX - 0.5f) * shakeAmp;
+            cam.position.x += sox;
+            cam.position.y += soy;
+            camPos.x += sox;
+            camPos.y += soy;
+        }
 
-        BeginDrawing();
-        ClearBackground(Color{116, 152, 186, 255});
-
-        BeginMode3D(cam);
+        // Solid world, drawn twice when shadows are on: once into the shadow
+        // map from the light's view, once for real with the shadow shader.
+        auto DrawSolidWorld = [&](bool forShadow) {
         // Ground + arena floor.
         DrawCube({0, -0.07f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
-        float H = map.halfSize;
         DrawCube({0, -0.01f, 0}, 2 * H + 1.0f, 0.04f, 2 * H + 1.0f, Color{96, 100, 108, 255});
         // Yard stripes for scale.
         for (float line = -H; line <= H; line += 8.0f) {
@@ -1486,7 +2096,7 @@ int main(int argc, char **argv) {
                 PlayerEnt &e = kv.second;
                 if (e.id == localId || !e.alive) continue;
                 Vec3 feet = e.renderPos;
-                if (Length(feet - camPos) > 90.0f) continue;
+                if (!forShadow && Length(feet - camPos) > 90.0f) continue;
                 float yaw = e.renderYaw;
                 Vec3 fwd{std::sin(yaw), 0.0f, -std::cos(yaw)};
                 Vec3 right = RightFromYaw(yaw);
@@ -1494,10 +2104,13 @@ int main(int argc, char **argv) {
                 Color torsoCol = team;
                 if (e.hitFlash > 0.0f) torsoCol = Color{255, 240, 230, 255};
 
-                // Blob shadow projected onto whatever is below.
-                RayHit ground = RaycastMap(map, feet + Vec3{0, 1.5f, 0}, {0, -1, 0}, 6.0f);
-                float shadowY = ground.hit ? ground.point.y : feet.y;
-                DrawCube({feet.x, shadowY + 0.02f, feet.z}, 0.95f, 0.03f, 0.95f, Color{20, 22, 26, 110});
+                // Fallback blob shadow (only when real shadows are unavailable).
+                if (!shadowsReady && !forShadow) {
+                    RayHit ground = RaycastMap(map, feet + Vec3{0, 1.5f, 0}, {0, -1, 0}, 6.0f);
+                    float shadowY = ground.hit ? ground.point.y : feet.y;
+                    DrawCube({feet.x, shadowY + 0.02f, feet.z}, 0.95f, 0.03f, 0.95f,
+                             Color{20, 22, 26, 110});
+                }
 
                 float swing = std::sin(e.walkPhase) * 0.22f;
                 Color pants{54, 58, 68, 255};
@@ -1511,16 +2124,87 @@ int main(int argc, char **argv) {
                 Vec3 headC = feet + Vec3{0, e.body.crouch ? 1.28f : 1.62f, 0};
                 DrawBoxOriented(headC, yaw, 0.0f, {0.34f, 0.34f, 0.34f}, Color{232, 190, 150, 255});
                 DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
-                // Gun.
+                // Gun (model depends on the weapon they hold).
                 Vec3 gunC = feet + fwd * 0.42f + Vec3{0, e.body.crouch ? 1.18f : 1.38f, 0} + right * 0.18f;
-                DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.13f, 0.78f}, Color{38, 40, 46, 255});
-                if (e.muzzle > 0.0f) {
+                if (e.weapon == WeaponId::Katana) {
+                    DrawBoxOriented(gunC, yaw, e.body.pitch - 0.4f, {0.045f, 0.09f, 0.9f},
+                                    Color{205, 212, 224, 255});
+                } else if (e.weapon == WeaponId::Rpg) {
+                    DrawBoxOriented(gunC, yaw, e.body.pitch, {0.16f, 0.16f, 1.05f}, Color{74, 84, 62, 255});
+                } else if (e.weapon == WeaponId::Pistol) {
+                    DrawBoxOriented(gunC, yaw, e.body.pitch, {0.08f, 0.12f, 0.42f}, Color{48, 50, 56, 255});
+                } else {
+                    DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.13f, 0.78f}, Color{38, 40, 46, 255});
+                }
+                if (e.muzzle > 0.0f && e.weapon != WeaponId::Katana) {
                     Vec3 tip = gunC + fwd * 0.45f + Vec3{0, 0.05f, 0};
                     DrawBoxOriented(tip, yaw, e.body.pitch, {0.07f, 0.3f, 0.12f}, Color{255, 190, 80, 255});
                     DrawBoxOriented(tip, yaw, e.body.pitch, {0.3f, 0.07f, 0.12f}, Color{255, 225, 140, 255});
                 }
             }
         }
+
+        // RPG pickup bobbing over the centre platform.
+        if (rpgAvailable) {
+            Vec3 base = kRpgPickupPos;
+            DrawCube(ToRay(base + Vec3{0, 0.03f, 0}), 1.7f, 0.05f, 1.7f, Color{255, 190, 60, 130});
+            float bob = std::sin(static_cast<float>(now) * 2.4f) * 0.07f;
+            Vec3 pc = base + Vec3{0, 0.62f + bob, 0};
+            float spin = static_cast<float>(now) * 1.4f;
+            DrawBoxOriented(pc, spin, 0.3f, {0.17f, 0.17f, 1.2f}, Color{74, 84, 62, 255});
+            DrawBoxOriented(pc + Vec3{0, 0.02f, 0}, spin, 0.3f, {0.13f, 0.13f, 0.3f},
+                            Color{150, 70, 55, 255});
+        }
+        // Rockets in flight.
+        for (auto &kv : rocketsFx) {
+            const RocketFx &r = kv.second;
+            float len = Length(r.vel);
+            if (len < 0.01f) continue;
+            float ryaw = std::atan2(r.vel.x, -r.vel.z);
+            float rpitch = std::asin(ClampF(r.vel.y / len, -1.0f, 1.0f));
+            DrawBoxOriented(r.pos, ryaw, rpitch, {0.15f, 0.15f, 0.6f}, Color{96, 102, 86, 255});
+            DrawBoxOriented(r.pos - r.vel / len * 0.42f, ryaw, rpitch, {0.17f, 0.17f, 0.3f},
+                            Color{255, 150, 60, 255});
+        }
+        }; // DrawSolidWorld
+
+        BeginDrawing();
+
+        // Shadow pass: render the solid world from the light into the depth map.
+        Matrix lightViewProj{};
+        if (shadowsReady) {
+            Camera3D lightCam{};
+            lightCam.position = ToRay(Vec3{-lightDirV.x * 85.0f, -lightDirV.y * 85.0f,
+                                           -lightDirV.z * 85.0f});
+            lightCam.target = {0, 0, 0};
+            lightCam.up = {0, 1, 0};
+            lightCam.projection = CAMERA_ORTHOGRAPHIC;
+            lightCam.fovy = 115.0f;
+            BeginTextureMode(shadowMapRT);
+            ClearBackground(WHITE);
+            BeginMode3D(lightCam);
+            lightViewProj = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
+            DrawSolidWorld(true);
+            EndMode3D();
+            EndTextureMode();
+        }
+
+        ClearBackground(Color{116, 152, 186, 255});
+
+        BeginMode3D(cam);
+        if (shadowsReady) {
+            rlEnableShader(shadowShader.id);
+            const int slot = 10;
+            rlActiveTextureSlot(slot);
+            rlEnableTexture(shadowMapRT.depth.id);
+            rlSetUniform(shadowMapLoc, &slot, SHADER_UNIFORM_INT, 1);
+            SetShaderValueMatrix(shadowShader, lightVPLoc, lightViewProj);
+            Vector3 viewPos = ToRay(camPos);
+            SetShaderValue(shadowShader, shadowShader.locs[SHADER_LOC_VECTOR_VIEW], &viewPos,
+                           SHADER_UNIFORM_VEC3);
+        }
+        DrawSolidWorld(false);
+        if (shadowsReady) rlDisableShader();
 
         // Tracers.
         for (const TracerFx &t : tracers) {
@@ -1542,30 +2226,59 @@ int main(int argc, char **argv) {
             DrawCube(ToRay(p.pos), p.size, p.size, p.size, col);
         }
 
-        // First-person viewmodel gun.
+        // First-person viewmodel weapon.
         if ((state == AppState::InGame || state == AppState::Paused) && localAlive) {
             float bobPhase = localBody.walkPhase;
             float bobY = std::sin(bobPhase * 2.0f) * 0.012f;
             float bobX = std::cos(bobPhase) * 0.008f;
             if (!localBody.grounded) { bobY *= 0.3f; bobX *= 0.3f; }
-            float reloadDip = reloadTimer > 0.0f ? std::sin((1.0f - reloadTimer / kReloadTime) * 3.14159f) * 0.16f : 0.0f;
+            float rt = CurDef().reloadTime;
+            float reloadDip = (reloadTimer > 0.0f && rt > 0.0f)
+                                  ? std::sin((1.0f - reloadTimer / rt) * 3.14159f) * 0.16f : 0.0f;
             Vec3 gunBase = camPos + camRight * (0.24f + bobX) +
                            camUp * (-0.21f + bobY - reloadDip) + camFwd * (0.48f - recoil * 0.07f);
+            float pitch = localBody.pitch + recoil * 0.03f;
             Color gunCol{42, 44, 50, 255};
             Color accent{96, 100, 110, 255};
-            DrawBoxOriented(gunBase, localBody.yaw, localBody.pitch + recoil * 0.03f,
-                            {0.085f, 0.15f, 0.62f}, gunCol);
-            Vec3 barrelC = gunBase + camFwd * 0.42f + camUp * 0.035f;
-            DrawBoxOriented(barrelC, localBody.yaw, localBody.pitch + recoil * 0.03f,
-                            {0.045f, 0.045f, 0.34f}, accent);
-            Vec3 magC = gunBase - camFwd * 0.02f - camUp * 0.16f;
-            DrawBoxOriented(magC, localBody.yaw, localBody.pitch + recoil * 0.03f + 0.18f,
-                            {0.06f, 0.22f, 0.09f}, accent);
-            Vec3 sightC = gunBase + camUp * 0.12f - camFwd * 0.05f;
-            DrawBoxOriented(sightC, localBody.yaw, localBody.pitch + recoil * 0.03f,
-                            {0.03f, 0.07f, 0.05f}, Color{220, 70, 60, 255});
+            if (localWeapon == WeaponId::Katana) {
+                float swing = swingTimer > 0.0f
+                                  ? 1.0f - swingTimer / WeaponDefOf(WeaponId::Katana).fireInterval
+                                  : 0.0f;
+                float chop = swing > 0.0f ? std::sin(swing * 3.14159f) : 0.0f;
+                Vec3 bladeC = gunBase + camFwd * 0.35f + camRight * (chop * 0.22f) +
+                              camUp * (chop * 0.18f);
+                DrawBoxOriented(bladeC, localBody.yaw - 0.18f + chop * 0.5f, pitch - 0.55f + chop * 1.5f,
+                                {0.035f, 0.09f, 0.95f}, Color{205, 212, 224, 255});
+                DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.05f, 0.06f, 0.22f},
+                                Color{70, 50, 40, 255});
+            } else if (localWeapon == WeaponId::Rpg) {
+                DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.17f, 0.17f, 1.05f},
+                                Color{74, 84, 62, 255});
+                Vec3 warhead = gunBase + camFwd * 0.62f + camUp * 0.02f;
+                DrawBoxOriented(warhead, localBody.yaw, pitch, {0.13f, 0.13f, 0.3f},
+                                Color{150, 70, 55, 255});
+                Vec3 sightC = gunBase + camUp * 0.14f - camFwd * 0.1f;
+                DrawBoxOriented(sightC, localBody.yaw, pitch, {0.03f, 0.08f, 0.05f},
+                                Color{220, 70, 60, 255});
+            } else if (localWeapon == WeaponId::Pistol) {
+                DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.075f, 0.14f, 0.4f}, gunCol);
+                Vec3 barrelC = gunBase + camFwd * 0.26f + camUp * 0.03f;
+                DrawBoxOriented(barrelC, localBody.yaw, pitch, {0.04f, 0.05f, 0.18f}, accent);
+                Vec3 gripC = gunBase - camFwd * 0.08f - camUp * 0.15f;
+                DrawBoxOriented(gripC, localBody.yaw, pitch + 0.25f, {0.055f, 0.2f, 0.08f},
+                                Color{60, 52, 46, 255});
+            } else {
+                DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.085f, 0.15f, 0.62f}, gunCol);
+                Vec3 barrelC = gunBase + camFwd * 0.42f + camUp * 0.035f;
+                DrawBoxOriented(barrelC, localBody.yaw, pitch, {0.045f, 0.045f, 0.34f}, accent);
+                Vec3 magC = gunBase - camFwd * 0.02f - camUp * 0.16f;
+                DrawBoxOriented(magC, localBody.yaw, pitch + 0.18f, {0.06f, 0.22f, 0.09f}, accent);
+                Vec3 sightC = gunBase + camUp * 0.12f - camFwd * 0.05f;
+                DrawBoxOriented(sightC, localBody.yaw, pitch, {0.03f, 0.07f, 0.05f},
+                                Color{220, 70, 60, 255});
+            }
             if (muzzleTimer > 0.0f) {
-                Vec3 tip = barrelC + camFwd * 0.22f;
+                Vec3 tip = gunBase + camFwd * (localWeapon == WeaponId::Rpg ? 0.8f : 0.55f);
                 float s = 0.16f + static_cast<float>(rand() % 100) / 500.0f;
                 DrawBoxOriented(tip, localBody.yaw, localBody.pitch, {0.05f, s * 1.6f, 0.1f},
                                 Color{255, 195, 90, 255});
@@ -1600,14 +2313,18 @@ int main(int argc, char **argv) {
                 std::string err;
                 std::string srvName = actions.hostName.empty() ? (displayName + "'s server")
                                                                : actions.hostName;
-                if (!StartHostGame(srvName, actions.hostBots, err))
+                if (!StartHostGame(srvName, actions.hostBots, err)) {
                     statusLine = err.empty() ? "Failed to host game." : err;
+                    AddToast(statusLine, 3);
+                }
                 break;
             }
             case MenuActions::Kind::JoinServer: {
                 std::string err;
-                if (!StartClientGame(actions.joinServer, err))
+                if (!StartClientGame(actions.joinServer, err)) {
                     statusLine = err.empty() ? "Failed to connect." : err;
+                    AddToast(statusLine, 3);
+                }
                 break;
             }
             case MenuActions::Kind::Quit:
@@ -1660,10 +2377,12 @@ int main(int argc, char **argv) {
                 float gap = 7.0f + spd * 1.6f + recoil * 7.0f;
                 float lenC = 9.0f;
                 Color cc{240, 246, 255, 235};
-                DrawLineEx({cx - gap - lenC, cy}, {cx - gap, cy}, 2.0f, cc);
-                DrawLineEx({cx + gap, cy}, {cx + gap + lenC, cy}, 2.0f, cc);
-                DrawLineEx({cx, cy - gap - lenC}, {cx, cy - gap}, 2.0f, cc);
-                DrawLineEx({cx, cy + gap}, {cx, cy + gap + lenC}, 2.0f, cc);
+                if (localWeapon != WeaponId::Katana) {
+                    DrawLineEx({cx - gap - lenC, cy}, {cx - gap, cy}, 2.0f, cc);
+                    DrawLineEx({cx + gap, cy}, {cx + gap + lenC, cy}, 2.0f, cc);
+                    DrawLineEx({cx, cy - gap - lenC}, {cx, cy - gap}, 2.0f, cc);
+                    DrawLineEx({cx, cy + gap}, {cx, cy + gap + lenC}, 2.0f, cc);
+                }
                 DrawCircle(static_cast<int>(cx), static_cast<int>(cy), 1.8f, cc);
                 if (hitmarkTimer > 0.0f || killmarkTimer > 0.0f) {
                     Color hm = killmarkTimer > 0.0f ? Color{255, 90, 70, 255} : Color{255, 255, 255, 255};
@@ -1725,32 +2444,75 @@ int main(int argc, char **argv) {
                               static_cast<int>((bw - 28) * frac), 8, hpCol);
             }
 
-            // Ammo (bottom-right).
+            // Ammo + weapon slots (bottom-right).
             {
+                const WeaponDef &def = WeaponDefOf(localWeapon);
                 float bw = 200;
                 float bx = sw - bw - 22, by = sh - 92;
+                // Weapon slots: 1 M4 / 2 Pistol / 3 Katana / 4 RPG.
+                const char *slotNames[4] = {"1 M4", "2 PIS", "3 KAT", "4 RPG"};
+                for (int sIdx = 0; sIdx < 4; sIdx++) {
+                    bool owned = sIdx < 3 || hasRpg;
+                    bool active = static_cast<int>(localWeapon) == sIdx;
+                    float sx = bx + static_cast<float>(sIdx) * 51.0f;
+                    Color sbg = active ? Color{205, 155, 65, 230}
+                                       : (owned ? Color{30, 36, 46, 200} : Color{18, 20, 26, 150});
+                    Color stx = active ? Color{25, 20, 10, 255}
+                                       : (owned ? Color{200, 210, 225, 255} : Color{110, 120, 135, 255});
+                    DrawRectangle(static_cast<int>(sx), static_cast<int>(by - 30), 47, 24, sbg);
+                    int tw2 = MeasureText(slotNames[sIdx], 14);
+                    DrawText(slotNames[sIdx], static_cast<int>(sx + (47 - tw2) * 0.5f),
+                             static_cast<int>(by - 25), 14, stx);
+                }
                 DrawRectangle(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw), 66,
                               Color{14, 17, 22, 185});
                 DrawRectangleLines(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw),
                                    66, Color{120, 135, 160, 160});
-                char ammoBuf[32];
-                std::snprintf(ammoBuf, sizeof(ammoBuf), "%d", ammo);
-                int aw = MeasureText(ammoBuf, 38);
-                DrawText(ammoBuf, static_cast<int>(bx + bw - 24 - aw), static_cast<int>(by + 6), 38,
-                         Color{245, 248, 252, 255});
-                DrawText("/ 30", static_cast<int>(bx + bw - 24 - aw) + aw + 4,
-                         static_cast<int>(by + 20), 20, Color{170, 185, 205, 255});
-                if (reloadTimer > 0.0f) {
-                    float frac = 1.0f - reloadTimer / kReloadTime;
-                    DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
-                                  static_cast<int>(bw - 28), 8, Color{40, 46, 56, 255});
-                    DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
-                                  static_cast<int>((bw - 28) * frac), 8, Color{240, 200, 90, 255});
-                    DrawText("RELOADING", static_cast<int>(bx + 14), static_cast<int>(by + 10), 18,
+                if (localWeapon == WeaponId::Katana) {
+                    DrawText("KATANA", static_cast<int>(bx + 14), static_cast<int>(by + 8), 30,
+                             Color{245, 248, 252, 255});
+                    DrawText("MELEE - CLICK TO SWING", static_cast<int>(bx + 14),
+                             static_cast<int>(by + 44), 14, Color{170, 185, 205, 255});
+                } else if (localWeapon == WeaponId::Rpg) {
+                    DrawText("RPG", static_cast<int>(bx + 14), static_cast<int>(by + 10), 24,
                              Color{240, 200, 90, 255});
-                } else if (localBody.crouch) {
-                    DrawText("CROUCHED", static_cast<int>(bx + 14), static_cast<int>(by + 16), 18,
-                             Color{150, 200, 240, 255});
+                    char rbuf[32];
+                    std::snprintf(rbuf, sizeof(rbuf), "%d", localRockets);
+                    int rw = MeasureText(rbuf, 38);
+                    DrawText(rbuf, static_cast<int>(bx + bw - 24 - rw), static_cast<int>(by + 6), 38,
+                             Color{245, 248, 252, 255});
+                    DrawText("ROCKETS", static_cast<int>(bx + 14), static_cast<int>(by + 42), 15,
+                             Color{170, 185, 205, 255});
+                    if (localRockets <= 0)
+                        DrawText("OUT!", static_cast<int>(bx + 76), static_cast<int>(by + 42), 15,
+                                 Color{245, 90, 80, 255});
+                } else {
+                    char ammoBuf[32];
+                    std::snprintf(ammoBuf, sizeof(ammoBuf), "%d", CurAmmo());
+                    int aw = MeasureText(ammoBuf, 38);
+                    DrawText(ammoBuf, static_cast<int>(bx + bw - 24 - aw), static_cast<int>(by + 6), 38,
+                             Color{245, 248, 252, 255});
+                    char magBuf[16];
+                    std::snprintf(magBuf, sizeof(magBuf), "/ %d", def.magSize);
+                    DrawText(magBuf, static_cast<int>(bx + bw - 24 - aw) + aw + 4,
+                             static_cast<int>(by + 20), 20, Color{170, 185, 205, 255});
+                    DrawText(def.name, static_cast<int>(bx + 14), static_cast<int>(by + 12), 20,
+                             Color{240, 200, 90, 255});
+                    if (reloadTimer > 0.0f && def.reloadTime > 0.0f) {
+                        float frac = 1.0f - reloadTimer / def.reloadTime;
+                        DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
+                                      static_cast<int>(bw - 28), 8, Color{40, 46, 56, 255});
+                        DrawRectangle(static_cast<int>(bx + 14), static_cast<int>(by + 50),
+                                      static_cast<int>((bw - 28) * frac), 8, Color{240, 200, 90, 255});
+                        DrawText("RELOADING", static_cast<int>(bx + 14), static_cast<int>(by + 34), 16,
+                                 Color{240, 200, 90, 255});
+                    } else if (CurAmmo() <= 0) {
+                        DrawText("PRESS R", static_cast<int>(bx + 14), static_cast<int>(by + 40), 16,
+                                 Color{245, 90, 80, 255});
+                    } else if (localBody.crouch) {
+                        DrawText("CROUCHED", static_cast<int>(bx + 14), static_cast<int>(by + 40), 16,
+                                 Color{150, 200, 240, 255});
+                    }
                 }
             }
 
@@ -1967,12 +2729,40 @@ int main(int argc, char **argv) {
             }
         }
 
+        // ---- Toast notifications (top-centre, drawn in every state) ----
+        {
+            float ty = 56.0f;
+            for (const Toast &t : toasts) {
+                float fadeIn = ClampF(t.age / 0.18f, 0.0f, 1.0f);
+                float fadeOut = ClampF((t.life - t.age) / 0.5f, 0.0f, 1.0f);
+                float a = std::min(fadeIn, fadeOut);
+                Color bar = t.kind == 3 ? Color{245, 90, 80, 255}
+                            : t.kind == 2 ? Color{245, 190, 70, 255}
+                            : t.kind == 1 ? Color{90, 220, 120, 255}
+                                          : Color{90, 160, 255, 255};
+                bar.a = static_cast<uint8_t>(255.0f * a);
+                int tw = MeasureText(t.text.c_str(), 19);
+                float bw = static_cast<float>(tw) + 36.0f;
+                float bx = sw * 0.5f - bw * 0.5f;
+                DrawRectangle(static_cast<int>(bx), static_cast<int>(ty), static_cast<int>(bw), 28,
+                              Color{14, 17, 22, static_cast<uint8_t>(190.0f * a)});
+                DrawRectangle(static_cast<int>(bx), static_cast<int>(ty), 4, 28, bar);
+                DrawText(t.text.c_str(), static_cast<int>(bx + 14), static_cast<int>(ty + 5), 19,
+                         Color{240, 244, 250, static_cast<uint8_t>(255.0f * a)});
+                ty += 34.0f;
+            }
+        }
+
         EndDrawing();
     }
 
     if (state == AppState::InGame || state == AppState::Paused || state == AppState::Connecting)
         DisconnectToMenu("");
     settings.Save();
+    if (shadowsReady) {
+        UnloadShadowmapRT(shadowMapRT);
+        UnloadShader(shadowShader);
+    }
     CloseAudioDevice();
     CloseWindow();
     return 0;

@@ -26,6 +26,11 @@ PcmSfx GenerateKillConfirm(); // two-tone chime on a kill
 PcmSfx GenerateReload();      // mag out / mag in / charging-handle clicks
 PcmSfx GenerateEmptyClick();  // dry-fire click
 PcmSfx GenerateSpawnBlip();   // soft respawn cue
+PcmSfx GeneratePistolShot();  // short sharp crack
+PcmSfx GenerateKatanaSwing(); // metallic whoosh
+PcmSfx GenerateRocketLaunch();// RPG whoosh + thump
+PcmSfx GenerateExplosionBoom();// deep explosion rumble
+PcmSfx GeneratePickupChime(); // pickup jingle
 
 float PeakAbs(const PcmSfx &sfx);
 double RmsLevel(const PcmSfx &sfx);

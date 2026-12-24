@@ -98,12 +98,13 @@ std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc:
     return w.data;
 }
 std::vector<uint8_t> MakeShot(uint32_t shooterId, uint32_t seq, const rc::Vec3 &origin,
-                              const rc::Vec3 &dir) {
+                              const rc::Vec3 &dir, uint8_t weapon) {
     Writer w = Begin(Pkt::Shot);
     w.U32(shooterId);
     w.U32(seq);
     w.Vec3(origin);
     w.Vec3(dir);
+    w.U8(weapon);
     return w.data;
 }
 std::vector<uint8_t> MakeTracer(uint32_t shooterId, uint32_t seq, const rc::Vec3 &from,
@@ -187,6 +188,40 @@ std::vector<uint8_t> MakeServerInfo(const std::string &name, const std::string &
     return w.data;
 }
 
+std::vector<uint8_t> MakeRocketFire(uint32_t ownerId, uint32_t seq) {
+    Writer w = Begin(Pkt::RocketFire);
+    w.U32(ownerId);
+    w.U32(seq);
+    return w.data;
+}
+std::vector<uint8_t> MakeRocketState(uint32_t ownerId, uint32_t seq, const rc::Vec3 &pos,
+                                     const rc::Vec3 &vel, bool alive) {
+    Writer w = Begin(Pkt::RocketState);
+    w.U32(ownerId);
+    w.U32(seq);
+    w.Vec3(pos);
+    w.Vec3(vel);
+    w.U8(alive ? 1 : 0);
+    return w.data;
+}
+std::vector<uint8_t> MakeExplosion(const rc::Vec3 &pos) {
+    Writer w = Begin(Pkt::Explosion);
+    w.Vec3(pos);
+    return w.data;
+}
+std::vector<uint8_t> MakePickupSync(bool available) {
+    Writer w = Begin(Pkt::PickupSync);
+    w.U8(available ? 1 : 0);
+    return w.data;
+}
+std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t rockets) {
+    Writer w = Begin(Pkt::WeaponSync);
+    w.U32(playerId);
+    w.U8(weapon);
+    w.U8(rockets);
+    return w.data;
+}
+
 // ---- Parsers -------------------------------------------------------------------
 namespace {
 bool HeaderOk(const std::vector<uint8_t> &data, Pkt expect) {
@@ -214,6 +249,7 @@ bool ParseShot(const std::vector<uint8_t> &data, ShotMsg &out) {
     out.seq = r.U32();
     out.origin = r.Vec();
     out.dir = r.Vec();
+    out.weapon = r.U8();
     return r.ok;
 }
 bool ParseTracer(const std::vector<uint8_t> &data, TracerMsg &out) {
@@ -276,6 +312,48 @@ bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out) {
     out.fromId = r.U32();
     out.fromName = r.Str();
     out.text = r.Str();
+    return r.ok;
+}
+bool ParseRocketFire(const std::vector<uint8_t> &data, RocketFireMsg &out) {
+    if (!HeaderOk(data, Pkt::RocketFire)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.ownerId = r.U32();
+    out.seq = r.U32();
+    return r.ok;
+}
+bool ParseRocketState(const std::vector<uint8_t> &data, RocketStateMsg &out) {
+    if (!HeaderOk(data, Pkt::RocketState)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.ownerId = r.U32();
+    out.seq = r.U32();
+    out.pos = r.Vec();
+    out.vel = r.Vec();
+    out.alive = r.U8() != 0;
+    return r.ok;
+}
+bool ParseExplosion(const std::vector<uint8_t> &data, ExplosionMsg &out) {
+    if (!HeaderOk(data, Pkt::Explosion)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.pos = r.Vec();
+    return r.ok;
+}
+bool ParsePickupSync(const std::vector<uint8_t> &data, PickupSyncMsg &out) {
+    if (!HeaderOk(data, Pkt::PickupSync)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.available = r.U8() != 0;
+    return r.ok;
+}
+bool ParseWeaponSync(const std::vector<uint8_t> &data, WeaponSyncMsg &out) {
+    if (!HeaderOk(data, Pkt::WeaponSync)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.playerId = r.U32();
+    out.weapon = r.U8();
+    out.rockets = r.U8();
     return r.ok;
 }
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out) {

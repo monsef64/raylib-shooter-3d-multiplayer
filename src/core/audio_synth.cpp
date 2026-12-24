@@ -175,6 +175,103 @@ PcmSfx GenerateSpawnBlip() {
     return sfx;
 }
 
+PcmSfx GeneratePistolShot() {
+    PcmSfx sfx = MakeSilent(0.18f);
+    Rng rng(0x5157u);
+    float phase = 0.0f;
+    float prevWhite = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float w = rng.White();
+        float hp = w - prevWhite * 0.96f;
+        prevWhite = w;
+        float crackEnv = (t < 0.003f) ? (1.0f - t / 0.003f) : 0.0f;
+        float crack = hp * crackEnv * crackEnv * 1.6f;
+        float freq = 60.0f + 130.0f * std::exp(-t * 40.0f);
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float thump = std::sin(phase) * std::exp(-t * 30.0f) * 0.7f;
+        sfx.samples[i] = crack + thump + w * std::exp(-t * 60.0f) * 0.4f;
+    }
+    Normalize(sfx, 0.9f);
+    FadeOut(sfx, 0.02f);
+    return sfx;
+}
+
+PcmSfx GenerateKatanaSwing() {
+    PcmSfx sfx = MakeSilent(0.24f);
+    Rng rng(0x1357u);
+    float lp = 0.0f;
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float ph = t / 0.24f;
+        float w = rng.White();
+        float alpha = 0.04f + 0.5f * ph;
+        lp += alpha * (w - lp);
+        float freq = 2400.0f + 1800.0f * ph;
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float ring = std::sin(phase) * 0.12f;
+        float env = std::sin(3.14159265f * std::min(1.0f, ph));
+        sfx.samples[i] = (lp * 1.7f + ring) * env;
+    }
+    Normalize(sfx, 0.8f);
+    FadeOut(sfx, 0.03f);
+    return sfx;
+}
+
+PcmSfx GenerateRocketLaunch() {
+    PcmSfx sfx = MakeSilent(0.5f);
+    Rng rng(0x2468u);
+    float lp = 0.0f;
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float w = rng.White();
+        lp += 0.28f * (w - lp);
+        phase += 65.0f * 2.0f * 3.14159265f / kSr;
+        float thump = std::sin(phase) * std::exp(-t * 16.0f) * 0.7f;
+        sfx.samples[i] = lp * 1.4f * std::exp(-t * 5.0f) + thump;
+    }
+    Normalize(sfx, 0.9f);
+    FadeOut(sfx, 0.08f);
+    return sfx;
+}
+
+PcmSfx GenerateExplosionBoom() {
+    PcmSfx sfx = MakeSilent(0.9f);
+    Rng rng(0x9753u);
+    float lp = 0.0f;
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float w = rng.White();
+        lp += 0.13f * (w - lp);
+        float freq = 30.0f + 55.0f * std::exp(-t * 4.0f);
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float boom = std::sin(phase) * 0.85f;
+        sfx.samples[i] = (lp * 1.9f + boom) * std::exp(-t * 4.2f);
+    }
+    Normalize(sfx, 0.95f);
+    FadeOut(sfx, 0.12f);
+    return sfx;
+}
+
+PcmSfx GeneratePickupChime() {
+    PcmSfx sfx = MakeSilent(0.18f);
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float freq = (t < 0.08f) ? 880.0f : 1320.0f;
+        float localT = (t < 0.08f) ? t : (t - 0.08f);
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float env = std::exp(-localT * 18.0f);
+        sfx.samples[i] = std::sin(phase) * env * 0.6f;
+    }
+    Normalize(sfx, 0.8f);
+    FadeOut(sfx, 0.04f);
+    return sfx;
+}
+
 float PeakAbs(const PcmSfx &sfx) {
     float peak = 0.0f;
     for (float s : sfx.samples) peak = std::max(peak, std::abs(s));

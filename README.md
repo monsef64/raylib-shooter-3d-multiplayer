@@ -15,12 +15,26 @@ offline mode with bots so it is always immediately playable.
 ## Features
 
 - **First-person shooter** — mouse-look, WASD movement, sprint, jump, crouch,
-  auto-step stairs, 30-round magazine, reload, recoil/bob viewmodel, tracers,
-  impact particles, hitmarker + kill confirm, damage direction indicator.
+  auto-step stairs, reload, recoil/bob viewmodel, tracers, impact particles,
+  hitmarker + kill confirm, damage direction indicator.
+- **Four weapons** — M4 carbine (full-auto, 30 rounds), pistol (12 rounds,
+  harder hitting), katana (silent melee slash) and an **RPG** that spawns at the
+  centre platform: grab it for 3 rockets (host-validated projectiles with splash
+  damage and knockback — rocket jumping works). Death drops the RPG; it respawns
+  at the centre after 20 s. Switch with `1`–`4` or the mouse wheel.
+- **Half-Life style movement** — Quake/HL air-accelerate + ground-friction skip:
+  hold jump and strafe to bunny-hop and build speed past walk speed.
+- **Directional shadows** — real-time PCF shadow mapping (custom shader on the
+  raylib shadowmap technique) so blocks, players and rockets cast shadows; falls
+  back to flat lighting + blob shadows on GPUs where shaders fail.
+- **Bot vision cones** — bots only target enemies inside their 130° field of
+  view (plus a point-blank proximity sense) with line of sight, and hunt your
+  last seen position briefly. Sneak up behind them safely.
 - **Small cover map (“BLOCKYARD”)** — 64×64 m arena: perimeter walls, crate stacks,
   chest-high barriers (full cover when crouched), concrete pillars and a raised
   central platform with stairs. 8 spawn points, farthest-from-enemy respawn picks.
-- **Generated shooting sound** — the gunshot (and hit/kill/reload/empty/spawn cues)
+- **Generated shooting sound** — the gunshot (and hit/kill/reload/empty/spawn/pistol/
+  katana/rocket/explosion/pickup cues)
   is synthesised sample-by-sample: high-frequency crack + low-passed noise body +
   pitch-dropping thump + mechanism click. WAVs are generated into `assets/sfx/` with
   `tools/gen_sounds.py`; at runtime the game loads those files if present and falls
@@ -30,6 +44,8 @@ offline mode with bots so it is always immediately playable.
   are [raygui](https://github.com/raysan5/raygui) controls (vendored in
   `third_party/raygui/`). The in-game HUD shows crosshair, health bar, ammo/reload,
   killfeed, chat, scoreboard (Tab), compass, minimap, damage vignette and respawn timer.
+- **Toast notifications** — top-centre popups for connection problems, timeouts,
+  RPG pickups/respawns and other info/warning/error events (colour-coded, auto-fading).
 - **Steamworks multiplayer (AppID 480 / Spacewar)**
   - `SteamAPI_InitEx` with `steam_appid.txt` (480) copied next to the executable.
   - **Host:** creates a *public Steam lobby* (`CreateLobby`) with metadata
@@ -46,7 +62,7 @@ offline mode with bots so it is always immediately playable.
   health/kills/deaths/respawns and broadcasts tracers/damage/death events. Clients
   predict tracers/sound locally for responsiveness.
 - **Offline bots** — host players can add 0–5 simple bots (waypoint wandering,
-  line-of-sight combat) so matches are testable solo and against friends.
+  vision-cone combat) so matches are testable solo and against friends.
 - **LAN fallback** — same wire protocol over UDP with broadcast discovery
   (`255.255.255.255:7777`) and manual `IP:PORT` connect when Steam is unavailable.
 
@@ -59,7 +75,8 @@ offline mode with bots so it is always immediately playable.
 | `LMB` (hold) | Fire |
 | `R` | Reload |
 | `Shift` | Sprint |
-| `Space` | Jump |
+| `Space` | Jump (hold + strafe to bunny-hop) |
+| `1` `2` `3` `4` / wheel | Switch weapon: M4 / pistol / katana / RPG |
 | `Ctrl` / `C` | Crouch |
 | `T` | Chat |
 | `Tab` (hold) | Scoreboard |
@@ -151,7 +168,7 @@ src/net/transport_steam.*     Steamworks: matchmaking lobbies + NetworkingSocket
 src/net/transport_lan.*       Fallback UDP transport + broadcast discovery
 tests/core_tests.cpp          Headless tests for the core (109 checks)
 tools/gen_sounds.py           Generates assets/sfx/*.wav
-assets/sfx/*.wav              Generated gunshot/hit/kill/reload/empty/spawn sounds
+assets/sfx/*.wav              Generated gunshot/hit/kill/reload/empty/spawn/pistol/katana/rocket/explosion/pickup sounds
 third_party/raygui/           Vendored raygui 5.0 (MIT)
 ```
 

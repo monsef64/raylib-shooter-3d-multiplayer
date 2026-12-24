@@ -35,9 +35,9 @@ bool BigButton(float x, float y, float w, const char *text) {
 void DrawControlsHint(float x, float y) {
     const char *lines[] = {
         "WASD move      Mouse look     LMB fire",
-        "R reload       Shift sprint   Space jump",
-        "Ctrl crouch    T chat         Tab scores",
-        "Esc pause",
+        "1/2/3/4 weapons  Wheel switch  R reload",
+        "Shift sprint   Ctrl crouch    Hold Space: bhop",
+        "T chat         Tab scores     Esc pause",
     };
     float yy = y;
     for (const char *line : lines) {
@@ -83,6 +83,33 @@ void UiInitStyles() {
     GuiSetStyle(LABEL, TEXT_SIZE, 18);
     GuiSetStyle(VALUEBOX, TEXT_SIZE, 18);
     GuiSetStyle(TEXTBOX, TEXT_SIZE, 18);
+    // Text editing in raygui only works with wrap-mode NONE and read-write
+    // boxes; set them explicitly so typing can never be silently disabled.
+    GuiSetStyle(DEFAULT, TEXT_WRAP_MODE, TEXT_WRAP_NONE);
+    GuiSetStyle(TEXTBOX, TEXT_READONLY, 0);
+}
+
+// --- Text-field focus manager ---------------------------------------------------
+// raygui's GuiTextBox takes editMode by value and reports "clicked" via its
+// return value; juggling several of those toggles independently is fragile.
+// Instead we track ONE focused field per screen and drive editMode from
+// mouse clicks ourselves: click a field to focus it, click elsewhere or
+// press Enter/Esc to unfocus. Typing then always goes to the focused box.
+enum TextFieldId { FIELD_NONE = 0, FIELD_SERVER_NAME = 1, FIELD_MANUAL_ADDR = 2, FIELD_PLAYER_NAME = 3 };
+
+bool DrawTextField(MenuState &state, Rectangle bounds, char *text, int textSize, int fieldId) {
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        Vector2 mp = GetMousePosition();
+        if (CheckCollisionPointRec(mp, bounds)) state.activeField = fieldId;
+        else if (state.activeField == fieldId) state.activeField = FIELD_NONE;
+    }
+    const bool focused = (state.activeField == fieldId);
+    int result = GuiTextBox(bounds, text, textSize, focused);
+    if (focused && (result != 0 || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ESCAPE))) {
+        state.activeField = FIELD_NONE;
+        return false;
+    }
+    return focused;
 }
 
 MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &settings) {
@@ -132,14 +159,13 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
         float w = panel.width - 56;
         float y = panel.y + 52;
 
-        GuiLabel({x, y, w, 24}, "Server name");
-        if (GuiTextBox({x, y + 26, w, 36}, state.serverName, sizeof(state.serverName),
-                       state.editServerName))
-            state.editServerName = !state.editServerName;
+        GuiLabel({x, y, w, 24}, "Server name (click box, then type)");
+        DrawTextField(state, {x, y + 26, w, 36}, state.serverName, sizeof(state.serverName),
+                      FIELD_SERVER_NAME);
         y += 84;
-        GuiLabel({x, y, w, 24}, "Bots on your team of targets (0-5)");
+        GuiLabel({x, y, w, 24}, "Bots (0-5) - use the arrow buttons");
         int botsBefore = state.bots;
-        GuiValueBox({x, y + 26, w, 36}, "", &state.bots, 0, 5, false);
+        GuiSpinner({x, y + 26, w, 36}, "", &state.bots, 0, 5, false);
         if (state.bots != botsBefore) settings.bots = state.bots;
         y += 84;
         char info[128];
@@ -216,9 +242,8 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
 
         if (!ctx.steamActive) {
             GuiLabel({x, y, w, 24}, "Direct connect (IP or IP:PORT):");
-            if (GuiTextBox({x, y + 26, w - 140, 36}, state.manualAddress,
-                           sizeof(state.manualAddress), state.editManualAddress))
-                state.editManualAddress = !state.editManualAddress;
+            DrawTextField(state, {x, y + 26, w - 140, 36}, state.manualAddress,
+                          sizeof(state.manualAddress), FIELD_MANUAL_ADDR);
             if (GuiButton({x + w - 130, y + 26, 130, 36}, "CONNECT")) {
                 actions.kind = MenuActions::Kind::JoinServer;
                 actions.joinServer.name = "Manual server";
@@ -244,9 +269,7 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
             std::strncpy(nameBuf, settings.playerName.c_str(), sizeof(nameBuf) - 1);
             nameInit = true;
         }
-        static bool nameEdit = false;
-        if (GuiTextBox({x, y + 212, w, 34}, nameBuf, sizeof(nameBuf), nameEdit))
-            nameEdit = !nameEdit;
+        DrawTextField(state, {x, y + 212, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
         if (std::strcmp(nameBuf, settings.playerName.c_str()) != 0) {
             settings.playerName = nameBuf;
             actions.settingsChanged = true;

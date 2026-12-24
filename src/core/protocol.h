@@ -11,7 +11,7 @@
 
 namespace rc {
 
-inline constexpr uint32_t kProtocolVersion = 1;
+inline constexpr uint32_t kProtocolVersion = 2;
 inline constexpr uint32_t kMaxPlayers = 12;
 inline constexpr uint32_t kBaseDamage = 25;
 inline constexpr uint32_t kHeadshotDamage = 55;
@@ -32,6 +32,11 @@ enum class Pkt : uint8_t {
     Ping = 12,       // client -> host : ticket u32
     Pong = 13,       // host -> client : ticket u32
     ServerInfo = 14, // LAN announce   : name str, map str, players u32, maxPlayers u32
+    RocketFire = 15, // client -> host : ownerId u32, seq u32
+    RocketState = 16,// host -> all    : ownerId u32, seq u32, pos vec3, vel vec3, alive u8 (20 Hz)
+    Explosion = 17,  // host -> all    : pos vec3
+    PickupSync = 18, // host -> all    : available u8 (RPG pickup)
+    WeaponSync = 19, // host -> all    : playerId u32, weapon u8, rockets u8
 };
 
 inline constexpr uint8_t kStateGrounded = 1 << 0;
@@ -71,7 +76,7 @@ std::vector<uint8_t> MakeWelcome(uint32_t yourId);
 std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc::Vec3 &vel,
                                      float yaw, float pitch, uint8_t flags);
 std::vector<uint8_t> MakeShot(uint32_t shooterId, uint32_t seq, const rc::Vec3 &origin,
-                              const rc::Vec3 &dir);
+                              const rc::Vec3 &dir, uint8_t weapon = 0);
 std::vector<uint8_t> MakeTracer(uint32_t shooterId, uint32_t seq, const rc::Vec3 &from,
                                 const rc::Vec3 &to, bool hitPlayer);
 std::vector<uint8_t> MakeDamage(uint32_t victimId, uint32_t attackerId, uint32_t damage,
@@ -88,6 +93,12 @@ std::vector<uint8_t> MakePing(uint32_t ticket);
 std::vector<uint8_t> MakePong(uint32_t ticket);
 std::vector<uint8_t> MakeServerInfo(const std::string &name, const std::string &mapName,
                                     uint32_t players, uint32_t maxPlayers);
+std::vector<uint8_t> MakeRocketFire(uint32_t ownerId, uint32_t seq);
+std::vector<uint8_t> MakeRocketState(uint32_t ownerId, uint32_t seq, const rc::Vec3 &pos,
+                                     const rc::Vec3 &vel, bool alive);
+std::vector<uint8_t> MakeExplosion(const rc::Vec3 &pos);
+std::vector<uint8_t> MakePickupSync(bool available);
+std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t rockets);
 
 // ---- Parsed views -------------------------------------------------------------
 struct PlayerStateMsg {
@@ -96,7 +107,7 @@ struct PlayerStateMsg {
     float yaw = 0, pitch = 0;
     uint8_t flags = 0;
 };
-struct ShotMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 origin, dir; };
+struct ShotMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 origin, dir; uint8_t weapon = 0; };
 struct TracerMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 from, to; bool hitPlayer = false; };
 struct DamageMsg { uint32_t victimId = 0, attackerId = 0, damage = 0, victimHealth = 0, seq = 0; };
 struct DeathMsg { uint32_t victimId = 0, killerId = 0, victimDeaths = 0, killerKills = 0; };
@@ -116,5 +127,16 @@ bool ParseRespawn(const std::vector<uint8_t> &data, RespawnMsg &out);
 bool ParseHealthSync(const std::vector<uint8_t> &data, HealthSyncMsg &out);
 bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out);
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out);
+struct RocketFireMsg { uint32_t ownerId = 0, seq = 0; };
+struct RocketStateMsg { uint32_t ownerId = 0, seq = 0; rc::Vec3 pos, vel; bool alive = false; };
+struct ExplosionMsg { rc::Vec3 pos; };
+struct PickupSyncMsg { bool available = false; };
+struct WeaponSyncMsg { uint32_t playerId = 0; uint8_t weapon = 0, rockets = 0; };
+
+bool ParseRocketFire(const std::vector<uint8_t> &data, RocketFireMsg &out);
+bool ParseRocketState(const std::vector<uint8_t> &data, RocketStateMsg &out);
+bool ParseExplosion(const std::vector<uint8_t> &data, ExplosionMsg &out);
+bool ParsePickupSync(const std::vector<uint8_t> &data, PickupSyncMsg &out);
+bool ParseWeaponSync(const std::vector<uint8_t> &data, WeaponSyncMsg &out);
 
 } // namespace rc

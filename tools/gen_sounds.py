@@ -141,6 +141,87 @@ def gen_spawn():
     return fade_out(normalize(out, 0.7), 0.02)
 
 
+def gen_pistol():
+    rng = random.Random(0x5157)
+    out = silence(0.18)
+    phase = 0.0
+    prev_white = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        hp = w - prev_white * 0.96
+        prev_white = w
+        crack_env = (1.0 - t / 0.003) if t < 0.003 else 0.0
+        crack = hp * crack_env * crack_env * 1.6
+        freq = 60.0 + 130.0 * math.exp(-t * 40.0)
+        phase += freq * 2.0 * math.pi / SR
+        thump = math.sin(phase) * math.exp(-t * 30.0) * 0.7
+        out[i] = crack + thump + w * math.exp(-t * 60.0) * 0.4
+    return fade_out(normalize(out, 0.9), 0.02)
+
+
+def gen_katana():
+    rng = random.Random(0x1357)
+    out = silence(0.24)
+    lp = 0.0
+    phase = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        ph = t / 0.24
+        w = rng.uniform(-1.0, 1.0)
+        alpha = 0.04 + 0.5 * ph
+        lp += alpha * (w - lp)
+        freq = 2400.0 + 1800.0 * ph
+        phase += freq * 2.0 * math.pi / SR
+        ring = math.sin(phase) * 0.12
+        env = math.sin(math.pi * min(1.0, ph))
+        out[i] = (lp * 1.7 + ring) * env
+    return fade_out(normalize(out, 0.8), 0.03)
+
+
+def gen_rocket():
+    rng = random.Random(0x2468)
+    out = silence(0.5)
+    lp = 0.0
+    phase = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        lp += 0.28 * (w - lp)
+        phase += 65.0 * 2.0 * math.pi / SR
+        thump = math.sin(phase) * math.exp(-t * 16.0) * 0.7
+        out[i] = lp * 1.4 * math.exp(-t * 5.0) + thump
+    return fade_out(normalize(out, 0.9), 0.08)
+
+
+def gen_explosion():
+    rng = random.Random(0x9753)
+    out = silence(0.9)
+    lp = 0.0
+    phase = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        w = rng.uniform(-1.0, 1.0)
+        lp += 0.13 * (w - lp)
+        freq = 30.0 + 55.0 * math.exp(-t * 4.0)
+        phase += freq * 2.0 * math.pi / SR
+        boom = math.sin(phase) * 0.85
+        out[i] = (lp * 1.9 + boom) * math.exp(-t * 4.2)
+    return fade_out(normalize(out, 0.95), 0.12)
+
+
+def gen_pickup():
+    out = silence(0.18)
+    phase = 0.0
+    for i in range(len(out)):
+        t = i / SR
+        freq = 880.0 if t < 0.08 else 1320.0
+        local_t = t if t < 0.08 else (t - 0.08)
+        phase += freq * 2.0 * math.pi / SR
+        out[i] = math.sin(phase) * math.exp(-local_t * 18.0) * 0.6
+    return fade_out(normalize(out, 0.8), 0.04)
+
+
 def write_wav(path, samples):
     frames = b"".join(
         struct.pack("<h", max(-32767, min(32767, int(max(-1.0, min(1.0, s)) * 32767))))
@@ -166,6 +247,11 @@ def main():
         "reload.wav": gen_reload(),
         "empty.wav": gen_empty(),
         "spawn.wav": gen_spawn(),
+        "pistol.wav": gen_pistol(),
+        "katana.wav": gen_katana(),
+        "rocket.wav": gen_rocket(),
+        "explosion.wav": gen_explosion(),
+        "pickup.wav": gen_pickup(),
     }
     for name, samples in sounds.items():
         path = os.path.join(args.out, name)

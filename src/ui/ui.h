@@ -17,8 +17,7 @@ struct MenuState {
     MenuScreen screen = MenuScreen::Title;
     char serverName[64] = "My BLOCKYARD server";
     char manualAddress[64] = "127.0.0.1:7777";
-    bool editServerName = false;
-    bool editManualAddress = false;
+    int activeField = 0; // focused text field id (0 = none); see ui.cpp
     int bots = 3;
     float browserScroll = 0.0f; // rows scrolled
 };

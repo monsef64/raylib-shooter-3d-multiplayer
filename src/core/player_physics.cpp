@@ -48,22 +48,42 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
     body.crouch = input.crouch;
     const float height = body.Height();
 
-    // --- Horizontal velocity: accelerate toward wish*speed ----------------
+    // --- Horizontal velocity: Half-Life style ground friction + air accel ---
+    // Grounded (and not jump-starting): friction-blend toward wish*speed.
+    // Airborne (and on the exact jump frame): Quake/HL "accelerate" adds
+    // speed along the wish direction only up to the wish speed projected
+    // onto it -- so strafing perpendicular to travel Keeps Building Speed,
+    // and holding jump re-jumps the instant we land, skipping ground
+    // friction that frame. Together that is bunny-hopping.
     Vec3 wish = input.wishDir;
     wish.y = 0.0f;
     float wishLen = Length(wish);
     if (wishLen > 1.0f) wish = wish / wishLen;
+    wishLen = Length(wish);
     float speed = kWalkSpeed * input.speedMul * (body.crouch ? kCrouchMul : 1.0f);
-    Vec3 targetVel = wish * speed;
 
-    const float accel = body.grounded ? 14.0f : 3.5f; // snappy ground, drifty air
-    float blend = 1.0f - std::exp(-accel * dt);
-    body.vel.x = LerpF(body.vel.x, targetVel.x, blend);
-    body.vel.z = LerpF(body.vel.z, targetVel.z, blend);
+    const bool wantJump = input.jump && body.grounded;
+    if (body.grounded && !wantJump) {
+        Vec3 targetVel = wish * speed;
+        const float accel = wishLen > 0.01f ? 14.0f : 10.0f; // friction with no input
+        float blend = 1.0f - std::exp(-accel * dt);
+        body.vel.x = LerpF(body.vel.x, targetVel.x, blend);
+        body.vel.z = LerpF(body.vel.z, targetVel.z, blend);
+    } else if (wishLen > 0.01f) {
+        Vec3 wishDir = wish / wishLen;
+        float current = body.vel.x * wishDir.x + body.vel.z * wishDir.z;
+        float addSpeed = speed - current;
+        if (addSpeed > 0.0f) {
+            float accelSpeed = kAirAccel * speed * dt;
+            float applied = std::min(accelSpeed, addSpeed);
+            body.vel.x += wishDir.x * applied;
+            body.vel.z += wishDir.z * applied;
+        }
+    }
 
-    // --- Gravity + jump ----------------------------------------------------
+    // --- Gravity + jump ------------------------------------------------------
     body.vel.y -= kGravity * dt;
-    if (input.jump && body.grounded) {
+    if (wantJump) {
         body.vel.y = kJumpVelocity;
         body.grounded = false;
     }
