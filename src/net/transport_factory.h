@@ -1,0 +1,15 @@
+#pragma once
+
+#include <memory>
+
+#include "transport.h"
+
+namespace rc {
+
+// Create the Steamworks transport if the SDK init succeeds; otherwise
+// returns nullptr (alive=false). Declared here so game code never has to
+// include <steam/steam_api.h> (which pulls in <windows.h> and clashes with
+// raylib's declarations on Windows).
+std::unique_ptr<ITransport> MakeSteamTransport(bool &alive);
+
+} // namespace rc

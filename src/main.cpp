@@ -5,6 +5,9 @@
 //  * Multiplayer: Steamworks (NetworkingSockets P2P + matchmaking lobbies)
 //    with an automatic LAN-UDP fallback when Steam is unavailable.
 // Host is authoritative for damage/death/respawn; shooting prediction is local.
+#if defined(_WIN32) && !defined(NOMINMAX)
+    #define NOMINMAX // must precede any windows.h/windef.h pull-in (winsock chain)
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -29,13 +32,10 @@
 #include "core/player_physics.h"
 #include "core/protocol.h"
 #include "net/transport.h"
+#include "net/transport_factory.h"
 #include "net/transport_lan.h"
 #include "settings.h"
 #include "ui/ui.h"
-
-#ifdef RC_USE_STEAM
-#include "net/transport_steam.h"
-#endif
 
 using namespace rc;
 
@@ -276,22 +276,22 @@ int main(int argc, char **argv) {
     std::unique_ptr<ITransport> transport;
     bool steamActive = false;
     std::string statusLine;
-#ifdef RC_USE_STEAM
     {
-        auto steam = std::make_unique<SteamTransport>();
-        if (steam->SteamAlive()) {
+        bool steamAlive = false;
+        auto steam = MakeSteamTransport(steamAlive);
+        if (steam) {
             steamActive = true;
             transport = std::move(steam);
             statusLine = "Steam connected as " + transport->PersonaName() + "  (AppID 480 Spacewar)";
         } else {
-            statusLine = "Steam unavailable -> LAN fallback (UDP 7777)";
             transport = std::make_unique<LanTransport>();
+#ifdef RC_USE_STEAM
+            statusLine = "Steam unavailable -> LAN fallback (UDP 7777)";
+#else
+            statusLine = "Steamworks SDK not linked -> LAN fallback (UDP 7777). See README to enable Steam.";
+#endif
         }
     }
-#else
-    transport = std::make_unique<LanTransport>();
-    statusLine = "Steamworks SDK not linked -> LAN fallback (UDP 7777). See README to enable Steam.";
-#endif
 
     std::string displayName;
     if (!settings.playerName.empty()) displayName = SanitiseName(settings.playerName, "Player");

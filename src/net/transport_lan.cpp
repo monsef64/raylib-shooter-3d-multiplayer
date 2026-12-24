@@ -6,6 +6,7 @@
 
 #include "../core/map.h"
 #include "../core/protocol.h"
+#include "transport_factory.h"
 
 namespace rc {
 namespace {
@@ -326,5 +327,12 @@ std::vector<DiscoveredServer> LanTransport::Discovery() {
     });
     return out;
 }
+
+#ifndef RC_USE_STEAM
+std::unique_ptr<ITransport> MakeSteamTransport(bool &alive) {
+    alive = false;
+    return nullptr;
+}
+#endif
 
 } // namespace rc

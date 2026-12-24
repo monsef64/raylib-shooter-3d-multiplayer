@@ -9,6 +9,7 @@
 
 #include "../core/map.h"
 #include "../core/protocol.h"
+#include "transport_factory.h"
 
 namespace rc {
 namespace {
@@ -345,6 +346,13 @@ void SteamTransport::OnLobbyEntered(LobbyEnter_t *pInfo, bool bIOFailure) {
     lobbyId_ = lobby;
     CSteamID owner = SteamMatchmaking()->GetLobbyOwner(lobby);
     if (owner.IsValid()) ConnectP2PTo(owner);
+}
+
+std::unique_ptr<ITransport> MakeSteamTransport(bool &alive) {
+    auto transport = std::make_unique<SteamTransport>();
+    alive = transport->SteamAlive();
+    if (!alive) return nullptr;
+    return transport;
 }
 
 } // namespace rc
