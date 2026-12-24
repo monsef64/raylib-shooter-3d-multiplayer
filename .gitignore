@@ -1,0 +1,24 @@
+# Build output
+/build/
+build*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Steamworks SDK (downloaded locally, see scripts/fetch_steamworks_sdk.sh)
+/third_party/steamworks/
+*.so
+*.dll
+*.dylib
+!assets/**
+
+# Local settings / saves
+save.cfg
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

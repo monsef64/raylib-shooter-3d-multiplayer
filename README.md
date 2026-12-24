@@ -1,1 +1,204 @@
-# raylib-shooter-3d-multiplayer
+# BLOCKYARD 3D — raylib FPS with Steamworks multiplayer
+
+A small first-person shooter built with [raylib](https://github.com/raysan5/raylib),
+[raygui](https://github.com/raysan5/raygui) menus, a custom player HUD, procedurally
+generated sound effects and **Steamworks multiplayer** (host / discover / join public
+Steam lobbies over SteamNetworkingSockets P2P), using the **Spacewar development
+AppID 480**.
+
+It also works without Steam: if the Steam client/SDK is unavailable it automatically
+falls back to a LAN-UDP transport with broadcast discovery on port 7777, and it has an
+offline mode with bots so it is always immediately playable.
+
+![genre](https://img.shields.io/badge/genre-FPS-blue) ![raylib](https://img.shields.io/badge/raylib-5.5-orange) ![steam](https://img.shields.io/badge/Steamworks-lobbies%20%2B%20P2P-brightgreen)
+
+## Features
+
+- **First-person shooter** — mouse-look, WASD movement, sprint, jump, crouch,
+  auto-step stairs, reload, recoil/bob viewmodel, tracers, impact particles,
+  hitmarker + kill confirm, damage direction indicator.
+- **Four weapons** — M4 carbine (full-auto, 30 rounds), pistol (12 rounds,
+  harder hitting), katana (silent melee slash) and an **RPG** that spawns at the
+  centre platform: grab it for 3 rockets (host-validated projectiles with splash
+  damage and knockback — rocket jumping works). Death drops the RPG; it respawns
+  at the centre after 20 s. Switch with `1`–`4` or the mouse wheel.
+- **Half-Life style movement** — Quake/HL air-accelerate + ground-friction skip:
+  hold jump and strafe to bunny-hop and build speed past walk speed.
+- **Directional shadows** — real-time PCF shadow mapping (custom shader on the
+  raylib shadowmap technique) so blocks, players and rockets cast shadows; falls
+  back to flat lighting + blob shadows on GPUs where shaders fail.
+- **Bot vision cones** — bots only target enemies inside their 130° field of
+  view (plus a point-blank proximity sense) with line of sight, and hunt your
+  last seen position briefly. Sneak up behind them safely.
+- **Small cover map (“BLOCKYARD”)** — 64×64 m arena: perimeter walls, crate stacks,
+  chest-high barriers (full cover when crouched), concrete pillars and a raised
+  central platform with stairs. 8 spawn points, farthest-from-enemy respawn picks.
+- **Generated shooting sound** — the gunshot (and hit/kill/reload/empty/spawn/pistol/
+  katana/rocket/explosion/pickup cues)
+  is synthesised sample-by-sample: high-frequency crack + low-passed noise body +
+  pitch-dropping thump + mechanism click. WAVs are generated into `assets/sfx/` with
+  `tools/gen_sounds.py`; at runtime the game loads those files if present and falls
+  back to in-memory synthesis (`src/core/audio_synth.*`) otherwise — no audio assets
+  are ever required.
+- **Menus with raygui + full HUD** — title/host/server-browser/settings/pause screens
+  are [raygui](https://github.com/raysan5/raygui) controls (vendored in
+  `third_party/raygui/`). The in-game HUD shows crosshair, health bar, ammo/reload,
+  killfeed, chat, scoreboard (Tab), compass, minimap, damage vignette and respawn timer.
+- **Toast notifications** — top-centre popups for connection problems, timeouts,
+  RPG pickups/respawns and other info/warning/error events (colour-coded, auto-fading).
+- **Steamworks multiplayer (AppID 480 / Spacewar)**
+  - `SteamAPI_InitEx` with `steam_appid.txt` (480) copied next to the executable.
+  - **Host:** creates a *public Steam lobby* (`CreateLobby`) with metadata
+    (server name, map, version, player count) and a `SteamNetworkingSockets`
+    P2P listen socket.
+  - **Discover:** `RequestLobbyList` filtered to this game’s version; the browser
+    lists open lobbies with map + players/max.
+  - **Join:** `JoinLobby` → connect P2P to the lobby owner. Friend invite /
+    rich-presence joins (`GameLobbyJoinRequested`) are handled from the menus too.
+  - **Game traffic:** reliable SteamNetworkingSockets messages (player state uses
+    unreliable/no-delay), persona name shown in-game.
+- **Host-authoritative gameplay** — clients send shots/state to the host; the host
+  raycasts against the map and player hitboxes (headshots ×2.2), owns
+  health/kills/deaths/respawns and broadcasts tracers/damage/death events. Clients
+  predict tracers/sound locally for responsiveness.
+- **Offline bots** — host players can add 0–5 simple bots (waypoint wandering,
+  vision-cone combat) so matches are testable solo and against friends.
+- **LAN fallback** — same wire protocol over UDP with broadcast discovery
+  (`255.255.255.255:7777`) and manual `IP:PORT` connect when Steam is unavailable.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| `W A S D` / arrows | Move |
+| Mouse | Look |
+| `LMB` (hold) | Fire |
+| `R` | Reload |
+| `Shift` | Sprint |
+| `Space` | Jump (hold + strafe to bunny-hop) |
+| `1` `2` `3` `4` / wheel | Switch weapon: M4 / pistol / katana / RPG |
+| `Ctrl` / `C` | Crouch |
+| `T` | Chat |
+| `Tab` (hold) | Scoreboard |
+| `Esc` | Pause / menu |
+
+CLI helpers: `./blockyard3d --offline [--bots N]`, `--host`, `--connect 192.168.1.5[:7777]`,
+`--name <name>`.
+
+## Building
+
+Requires CMake ≥ 3.16 and a C++17 compiler. On Linux, raylib needs the usual
+X11/OpenGL development packages (e.g. `libx11-dev libgl1-mesa-dev libxrandr-dev
+libxinerama-dev libxcursor-dev libxi-dev` on Debian/Ubuntu). raylib 5.5 itself is
+fetched automatically by CMake if no system install is found.
+
+```bash
+./build.sh                     # configure (Release) + build
+./build/blockyard3d            # play
+ctest --test-dir build         # simulation-core tests (headless-safe)
+```
+
+Headless CI (no GPU/X11): `cmake -S . -B build -DBLOCKYARD_HEADLESS_TESTS_ONLY=ON`
+builds only the core tests.
+
+### Continuous integration
+
+GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds
+the game with the Steamworks backend on **Linux** (`ubuntu-24.04`) and **Windows**
+(`windows-2022`, MSVC) on every push and pull request, runs the core tests, and
+uploads a runnable artifact per platform (`blockyard3d-Linux` /
+`blockyard3d-Windows`: executable + `assets/` + `steam_appid.txt` + the Steamworks
+runtime library) to the run summary.
+
+### Enabling Steamworks
+
+The Steam backend compiles only when the Steamworks SDK is present; otherwise the
+game builds with the LAN transport and says so in the menus. To enable Steam:
+
+```bash
+./scripts/fetch_steamworks_sdk.sh     # clones a public SDK mirror into third_party/steamworks/
+./build.sh
+```
+
+…or copy an official SDK (from <https://partner.steamgames.com>, free partner
+account) with `scripts/fetch_steamworks_sdk.sh /path/to/steamworks_sdk`. CMake
+auto-detects `third_party/steamworks/`, `$STEAMWORKS_SDK_PATH`, or
+`-DSTEAMWORKS_SDK_PATH=...`, links `libsteam_api` (`steam_api64` on Windows),
+copies the runtime library next to the executable, and sets `$ORIGIN` rpath on Linux.
+
+Notes on the dev AppID:
+
+- `steam_appid.txt` contains `480` (Spacewar). Steam must be **running and logged in**
+  for init/lobbies to work; with AppID 480 you are testing inside the Spacewar
+  universe, so lobby browsing shows other Spacewar dev lobbies (filtered by our
+  `ver=1` lobby metadata key).
+- **For a real release, get your own AppID** from Steamworks and replace `480`
+  in `steam_appid.txt` (and the `kSteamAppId` constant is informational only —
+  the client reads the file).
+
+### LAN play (no Steam)
+
+Host or join from the menus — servers announce themselves by UDP broadcast on
+port 7777 every second. Works on a single subnet; for two instances on one machine
+set `RC_LAN_PORT` to different values per instance and connect to `127.0.0.1:<port>`.
+Open UDP 7777 in your firewall if needed.
+
+## Sound generation
+
+```bash
+python3 tools/gen_sounds.py   # regenerates assets/sfx/*.wav (mono 44.1 kHz)
+```
+
+The same recipes live in `src/core/audio_synth.cpp` and are used at runtime as a
+fallback (and are covered by unit tests: peak/RMS/duration/WAV-header checks).
+
+## Architecture
+
+```
+src/main.cpp                  Game shell: loop, FPS controller, rendering, HUD, host logic
+src/ui/ui.cpp                 raygui screens (single RAYGUI_IMPLEMENTATION unit)
+src/core/math3d.h             Dependency-free vec3/AABB/ray math
+src/core/map.*                BLOCKYARD arena data + map raycast + spawn picking
+src/core/player_physics.*     AABB character controller (gravity/jump/crouch/step-up)
+src/core/protocol.*           Binary wire format shared by all transports
+src/core/audio_synth.*        Procedural SFX synthesis + WAV writer
+src/settings.*                save.cfg persistence (sensitivity/volume/name/bots)
+src/net/transport.h           ITransport abstraction (host/client/discovery)
+src/net/transport_steam.*     Steamworks: matchmaking lobbies + NetworkingSockets P2P
+src/net/transport_lan.*       Fallback UDP transport + broadcast discovery
+tests/core_tests.cpp          Headless tests for the core (109 checks)
+tools/gen_sounds.py           Generates assets/sfx/*.wav
+assets/sfx/*.wav              Generated gunshot/hit/kill/reload/empty/spawn/pistol/katana/rocket/explosion/pickup sounds
+third_party/raygui/           Vendored raygui 5.0 (MIT)
+```
+
+Design choices worth knowing:
+
+- **Simulation core is raylib-free.** Map/physics/protocol/audio compile and are
+  tested without a GPU/Steam, which keeps CI honest (`ctest`).
+- **One protocol, two transports.** Steam (reliable P2P) and LAN (UDP) carry the
+  same payloads; the transport is chosen at startup (Steam if `SteamAPI_InitEx`
+  succeeds, else LAN) and reuses one object for menus → session → disconnect.
+- **Host authority, client prediction.** Shots are validated by the host (origin
+  clamped near the shooter’s eye, map + hitbox raycast); the shooter still sees an
+  instant tracer/sound and impact effects are confirmed by the host echo.
+- **Interpolation.** Remote players are smoothed (position lerp + yaw damping) so
+  20 Hz state updates look continuous; first sightings snap instead of gliding.
+
+## Troubleshooting
+
+- *“Steam unavailable -> LAN fallback” in the menu* — the Steam client isn’t running
+  (or the SDK wasn’t linked at build time; see above). The game still works on LAN.
+- *No servers in the browser* — press **REFRESH**; on Steam, check a friend is
+  actually hosting with this build (`ver=1` filter); on LAN, both machines must be
+  on the same subnet with UDP 7777 reachable.
+- *No sound* — the game runs silently if no audio output device is available
+  (logs a raylib warning); shots etc. are still generated/played when a device exists.
+- *Window doesn’t open headless* — this is a desktop OpenGL game; use a real
+  display or Xvfb (`xvfb-run ./build/blockyard3d --offline`).
+
+## Credits / licenses
+
+- [raylib](https://github.com/raysan5/raylib) 5.5 and [raygui](https://github.com/raysan5/raygui) 5.0 — MIT/zlib (raygui vendored in `third_party/raygui/`).
+- Steamworks SDK — © Valve Corporation; not redistributed in this repo (fetched locally by the script above, git-ignored).
+- Game code and generated sounds in this repo: MIT.
