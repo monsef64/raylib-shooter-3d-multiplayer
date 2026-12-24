@@ -1,0 +1,130 @@
+name: Release binaries
+
+# Builds BLOCKYARD 3D for Linux and Windows (with the Steamworks backend)
+# and attaches the packaged games (executable + assets + Steamworks runtime)
+# as zip assets on a GitHub release.
+#
+# Run it manually (Actions tab -> "Release binaries" -> Run workflow) with
+# the release tag to fill (e.g. v1.0.0), or just push a v* tag and it runs
+# automatically. If the release does not exist yet it is created with
+# auto-generated notes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach binaries to (created if missing)"
+        required: true
+        default: "v1.0.0"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-binaries-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux
+            os: ubuntu-24.04
+            suffix: linux
+          - label: Windows
+            os: windows-2022
+            suffix: windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libgl1-mesa-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            zip
+
+      - name: Fetch Steamworks SDK
+        shell: bash
+        run: ./scripts/fetch_steamworks_sdk.sh
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run core tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package game
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          exe="$(find build -maxdepth 2 -type f \( -name 'blockyard3d' -o -name 'blockyard3d.exe' \) | head -n 1)"
+          test -n "$exe"
+          cp "$exe" dist/
+          cp -R assets dist/assets
+          cp steam_appid.txt dist/
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp third_party/steamworks/redistributable_bin/win64/steam_api64.dll dist/
+          else
+            cp third_party/steamworks/redistributable_bin/linux64/libsteam_api.so dist/
+          fi
+          ls -la dist
+
+      - name: Zip package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          zipname="blockyard3d-${{ steps.tag.outputs.tag }}-${{ matrix.suffix }}.zip"
+          (cd dist && zip -r "../$zipname" .)
+          echo "ZIP=$zipname" >> "$GITHUB_ENV"
+
+      - name: Zip package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zipname = "blockyard3d-${{ steps.tag.outputs.tag }}-${{ matrix.suffix }}.zip"
+          Compress-Archive -Path dist\* -DestinationPath $zipname -Force
+          echo "ZIP=$zipname" >> $env:GITHUB_ENV
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "BLOCKYARD 3D $tag" --generate-notes
+          gh release upload "$tag" "$ZIP" --clobber
+          echo "Uploaded $ZIP to release $tag"
