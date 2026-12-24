@@ -33,7 +33,6 @@
 #include "core/protocol.h"
 #include "net/transport.h"
 #include "net/transport_factory.h"
-#include "net/transport_lan.h"
 #include "settings.h"
 #include "ui/ui.h"
 
@@ -284,7 +283,7 @@ int main(int argc, char **argv) {
             transport = std::move(steam);
             statusLine = "Steam connected as " + transport->PersonaName() + "  (AppID 480 Spacewar)";
         } else {
-            transport = std::make_unique<LanTransport>();
+            transport = MakeLanTransport();
 #ifdef RC_USE_STEAM
             statusLine = "Steam unavailable -> LAN fallback (UDP 7777)";
 #else

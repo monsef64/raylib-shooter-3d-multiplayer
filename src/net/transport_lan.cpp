@@ -328,6 +328,10 @@ std::vector<DiscoveredServer> LanTransport::Discovery() {
     return out;
 }
 
+std::unique_ptr<ITransport> MakeLanTransport() {
+    return std::make_unique<LanTransport>();
+}
+
 #ifndef RC_USE_STEAM
 std::unique_ptr<ITransport> MakeSteamTransport(bool &alive) {
     alive = false;

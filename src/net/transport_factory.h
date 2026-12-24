@@ -12,4 +12,8 @@ namespace rc {
 // raylib's declarations on Windows).
 std::unique_ptr<ITransport> MakeSteamTransport(bool &alive);
 
+// Create the fallback LAN-UDP transport (keeps WinSock headers out of
+// translation units that include raylib.h).
+std::unique_ptr<ITransport> MakeLanTransport();
+
 } // namespace rc
