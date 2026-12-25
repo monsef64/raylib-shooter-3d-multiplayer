@@ -2,9 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.blockyard3d.game">
 
-    <!-- minSdk 21 (Android 5.0): broad device support. The .so libraries are
-         stored uncompressed and 16 KB page-aligned (see build_android.sh),
-         so extractNativeLibs=false allows direct memory mapping. -->
+    <!-- minSdk 21 (Android 5.0): broad device support. Native libraries are
+         stored uncompressed and 16 KB page-aligned (see build_android.sh)
+         AND extracted at install time (extractNativeLibs=true): maximal
+         compatibility - some Android versions/OEM scanners fail the
+         direct-mapping scan with "INSTALL_FAILED_INVALID_APK: code is
+         missing" even for correctly aligned libraries. -->
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35" />
 
     <!-- LAN discovery only; the Android build runs offline with bots. -->
@@ -18,7 +21,7 @@
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
         android:allowBackup="false"
         android:largeHeap="true"
-        android:extractNativeLibs="false">
+        android:extractNativeLibs="true">
 
         <activity
             android:name="android.app.NativeActivity"
