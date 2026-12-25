@@ -1,4 +1,4 @@
-// map.h -- playable maps (classic BLOCKYARD arena + ERANGEL island): cover
+// map.h -- playable maps (classic BLOCKYARD arena + CITY ocean world): cover
 // blocks, spawns, and the raycast used by shooting / bot line-of-sight checks.
 // Pure simulation data (no rendering types) so it can be unit-tested.
 #pragma once
@@ -13,7 +13,7 @@
 
 namespace rc {
 
-enum class BoxKind : uint8_t { Crate, Concrete, Barrier, Platform, Wall, Tree };
+enum class BoxKind : uint8_t { Crate, Concrete, Barrier, Platform, Wall, Tree, Terrain };
 
 // Uniform spatial index over collidable boxes (cell size in metres). Physics
 // queries only the cells overlapped by a body AABB instead of scanning every
@@ -33,35 +33,47 @@ struct MapBox {
     uint8_t r = 128, g = 128, b = 128; // base colour (render layer may jitter)
 };
 
-// Selectable maps. Arena is the original small map; Erangel is the large
+// Selectable maps. Arena is the original small map; City is the large
 // island. Values are persisted in save.cfg and sent in the Welcome packet.
-enum class MapId : int { Arena = 0, Erangel = 1 };
+enum class MapId : int { Arena = 0, City = 1 };
 inline constexpr const char *MapNameOf(MapId id) {
-    return id == MapId::Erangel ? "ERANGEL" : "BLOCKYARD";
+    return id == MapId::City ? "CITY" : "BLOCKYARD";
 }
 inline MapId MapIdFromName(const std::string &name) {
-    return name == "ERANGEL" ? MapId::Erangel : MapId::Arena;
+    // "ERANGEL" accepted for compat with pre-1.4.0 hosts/clients.
+    return (name == "CITY" || name == "ERANGEL") ? MapId::City : MapId::Arena;
 }
+
+// Where driveable vehicles are parked (per-map spawn points, filled by the
+// map builders; vehicles themselves are simulated by the game layer).
+struct VehicleSpawn {
+    Vec3 pos;
+    float yaw = 0.0f;
+    uint8_t colorIdx = 0;
+};
 
 struct GameMap {
     std::string name = "BLOCKYARD";         // display/advertised name
     float halfSize = 32.0f;                 // playable area is [-halfSize, +halfSize]
+    float seaFloorY = 0.0f;                 // floor plane when no box is underfoot
+                                            // (0 = solid ground everywhere; <0 = ocean maps)
     std::vector<MapBox> boxes;              // collidable cover / walls
     std::vector<MapBox> decor;              // non-collidable scenery (roofs, roads, canopy...)
     std::unordered_map<long long, std::vector<int>> boxGrid; // cell -> box indices
     std::vector<Vec3> spawns;               // feet positions
+    std::vector<VehicleSpawn> vehicles;     // parked-vehicle spawn points
 };
 
 // The classic small arena (the game's first map): perimeter walls, crate
 // stacks, chest-high barriers, pillars, central platform with stairs.
 GameMap BuildArenaMap();
 
-// The large Erangel-style island (1024x1024 m): towns, prison, container
+// The large CITY ocean world (4096x4096 m): island towns, prison, container
 // yard, hills, forests, roads, fields and a beach ring.
-GameMap BuildErangelMap();
+GameMap BuildCityMap();
 
 inline GameMap BuildMap(MapId id) {
-    return id == MapId::Erangel ? BuildErangelMap() : BuildArenaMap();
+    return id == MapId::City ? BuildCityMap() : BuildArenaMap();
 }
 
 struct RayHit {

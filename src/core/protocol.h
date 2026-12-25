@@ -11,9 +11,9 @@
 
 namespace rc {
 
-inline constexpr uint32_t kProtocolVersion = 3; // v3: Welcome carries host map id byte
+inline constexpr uint32_t kProtocolVersion = 4; // v4: input-based movement + prediction ack, vehicles
 inline constexpr uint32_t kMaxPlayers = 12;  // simultaneous real players (host + clients)
-inline constexpr uint32_t kMaxBots = 1024;    // host-simulated bots (not counted above)
+inline constexpr uint32_t kMaxBots = 100000;  // host-simulated bots (not counted above)
 inline constexpr uint32_t kBotIdBase = 1000000u; // bot ids are kBotIdBase + slot
 inline constexpr uint32_t kBaseDamage = 25;
 inline constexpr uint32_t kHeadshotDamage = 55;
@@ -39,11 +39,24 @@ enum class Pkt : uint8_t {
     Explosion = 17,  // host -> all    : pos vec3
     PickupSync = 18, // host -> all    : available u8 (RPG pickup)
     WeaponSync = 19, // host -> all    : playerId u32, weapon u8, rockets u8
+    Input = 20,      // client -> host : seq u32, yaw/pitch f32, wishX/Z f32, buttons u8,
+                     //                  lean s8, vehThr s8, vehSteer s8 (60 Hz, x2 redundant)
+    VehicleSync = 21, // host -> all   : id u8, pos vec3, yaw f32, speed f32, driverId u32
+    VehicleAction = 22, // client -> host: action u8 (0 enter / 1 exit), vehicleId u8
 };
 
 inline constexpr uint8_t kStateGrounded = 1 << 0;
 inline constexpr uint8_t kStateCrouch = 1 << 1;
 inline constexpr uint8_t kStateAlive = 1 << 2;
+inline constexpr uint8_t kStateLeanL = 1 << 3;
+inline constexpr uint8_t kStateLeanR = 1 << 4;
+inline constexpr uint8_t kStateSwimming = 1 << 5;
+
+// Input packet button bits.
+inline constexpr uint8_t kInJump = 1 << 0;
+inline constexpr uint8_t kInCrouch = 1 << 1;
+inline constexpr uint8_t kInSprint = 1 << 2;
+inline constexpr uint8_t kInBrake = 1 << 3;
 
 // ---- Binary writer / reader ------------------------------------------------
 struct Writer {
@@ -76,7 +89,7 @@ struct Reader {
 std::vector<uint8_t> MakeHello(const std::string &playerName);
 std::vector<uint8_t> MakeWelcome(uint32_t yourId, uint8_t mapId = 0);
 std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc::Vec3 &vel,
-                                     float yaw, float pitch, uint8_t flags);
+                                     float yaw, float pitch, uint8_t flags, uint32_t ackSeq = 0);
 std::vector<uint8_t> MakeShot(uint32_t shooterId, uint32_t seq, const rc::Vec3 &origin,
                               const rc::Vec3 &dir, uint8_t weapon = 0);
 std::vector<uint8_t> MakeTracer(uint32_t shooterId, uint32_t seq, const rc::Vec3 &from,
@@ -85,7 +98,8 @@ std::vector<uint8_t> MakeDamage(uint32_t victimId, uint32_t attackerId, uint32_t
                                 uint32_t victimHealth, uint32_t seq);
 std::vector<uint8_t> MakeDeath(uint32_t victimId, uint32_t killerId, uint32_t victimDeaths,
                                uint32_t killerKills);
-std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health);
+std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health,
+                                   uint32_t ackSeq = 0);
 std::vector<uint8_t> MakeHealthSync(uint32_t id, const std::string &name, uint32_t health,
                                     uint32_t kills, uint32_t deaths, bool alive);
 std::vector<uint8_t> MakeChat(uint32_t fromId, const std::string &fromName,
@@ -101,6 +115,11 @@ std::vector<uint8_t> MakeRocketState(uint32_t ownerId, uint32_t seq, const rc::V
 std::vector<uint8_t> MakeExplosion(const rc::Vec3 &pos);
 std::vector<uint8_t> MakePickupSync(bool available);
 std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t rockets);
+std::vector<uint8_t> MakeInput(uint32_t seq, float yaw, float pitch, float wishX, float wishZ,
+                               uint8_t buttons, int8_t lean, int8_t vehThr, int8_t vehSteer);
+std::vector<uint8_t> MakeVehicleSync(uint8_t id, const rc::Vec3 &pos, float yaw, float speed,
+                                     uint32_t driverId);
+std::vector<uint8_t> MakeVehicleAction(uint8_t action, uint8_t vehicleId);
 
 // ---- Parsed views -------------------------------------------------------------
 struct PlayerStateMsg {
@@ -108,12 +127,26 @@ struct PlayerStateMsg {
     rc::Vec3 pos, vel;
     float yaw = 0, pitch = 0;
     uint8_t flags = 0;
+    uint32_t ackSeq = 0; // last client input seq the host applied (own-player prediction)
 };
+struct NetInputMsg {
+    uint32_t seq = 0;
+    float yaw = 0, pitch = 0, wishX = 0, wishZ = 0;
+    uint8_t buttons = 0;
+    int8_t lean = 0, vehThr = 0, vehSteer = 0;
+};
+struct VehicleSyncMsg {
+    uint8_t id = 0;
+    rc::Vec3 pos;
+    float yaw = 0, speed = 0;
+    uint32_t driverId = 0;
+};
+struct VehicleActionMsg { uint8_t action = 0, vehicleId = 0; };
 struct ShotMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 origin, dir; uint8_t weapon = 0; };
 struct TracerMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 from, to; bool hitPlayer = false; };
 struct DamageMsg { uint32_t victimId = 0, attackerId = 0, damage = 0, victimHealth = 0, seq = 0; };
 struct DeathMsg { uint32_t victimId = 0, killerId = 0, victimDeaths = 0, killerKills = 0; };
-struct RespawnMsg { uint32_t id = 0; rc::Vec3 pos; uint32_t health = 0; };
+struct RespawnMsg { uint32_t id = 0; rc::Vec3 pos; uint32_t health = 0; uint32_t ackSeq = 0; };
 struct HealthSyncMsg {
     uint32_t id = 0; std::string name; uint32_t health = 0, kills = 0, deaths = 0; bool alive = false;
 };
@@ -126,6 +159,9 @@ bool ParseTracer(const std::vector<uint8_t> &data, TracerMsg &out);
 bool ParseDamage(const std::vector<uint8_t> &data, DamageMsg &out);
 bool ParseDeath(const std::vector<uint8_t> &data, DeathMsg &out);
 bool ParseRespawn(const std::vector<uint8_t> &data, RespawnMsg &out);
+bool ParseInput(const std::vector<uint8_t> &data, NetInputMsg &out);
+bool ParseVehicleSync(const std::vector<uint8_t> &data, VehicleSyncMsg &out);
+bool ParseVehicleAction(const std::vector<uint8_t> &data, VehicleActionMsg &out);
 bool ParseHealthSync(const std::vector<uint8_t> &data, HealthSyncMsg &out);
 bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out);
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out);

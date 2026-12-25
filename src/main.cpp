@@ -17,6 +17,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <deque>
 #include <map>
 #include <unordered_map>
 #include <memory>
@@ -31,6 +32,8 @@
 #include "core/audio_synth.h"
 #include "core/map.h"
 #include "core/math3d.h"
+#include "core/bot_skill.h"
+#include "core/vehicles.h"
 #include "core/bot_vision.h"
 #include "core/player_physics.h"
 #include "core/protocol.h"
@@ -50,6 +53,7 @@ constexpr float kRespawnDelay = 3.0f;
 constexpr float kBotHalfFovRad = 1.13446f; // 65 degrees
 constexpr float kBotProximitySense = 5.5f;
 constexpr float kStateSendInterval = 0.05f; // 20 Hz
+constexpr float kPredStep = 1.0f / 60.0f;      // fixed timestep for predicted movement
 constexpr float kLookSens = 0.0022f;
 
 const std::array<Color, 8> kPalette = {{
@@ -431,6 +435,8 @@ struct PlayerEnt {
     int rockets = 0;               // authoritative rocket count (host)
     double rocketGateUntil = 0.0;  // host rate-limit for RPG fire
     bool god = false;              // console cheat: host ignores damage to this ent
+    float leanVal = 0.0f;          // rendered lean (-1..1), smoothed (remote players)
+    int8_t netLean = 0;            // last lean received from network/host sim
     // Footstep audio (per-ent stride accumulator, driven by rendered movement)
     Vec3 stepAnchor{};
     float stepAccum = 0.0f;
@@ -441,6 +447,9 @@ struct PlayerEnt {
 struct BotBrain {
     uint32_t id = 0;
     uint32_t targetId = 0;   // cached scan target (scans are staggered)
+    float aimErrMul = 1.0f, reactionMul = 1.0f, fireMul = 1.0f, burstPauseMul = 1.0f;
+    float skillJitter = 1.0f;
+    int burstShots = 1, burstLeft = 0;
     bool seesTarget = false; // last scan had line of sight on targetId
     float scanTimer = 0.0f;  // vision scan countdown (staggered per bot)
     float simDt = 0.0f;      // batched physics dt for far-away bots
@@ -493,7 +502,7 @@ CliOpts ParseCli(int argc, char **argv) {
         else if (a == "--bots" && i + 1 < argc) o.bots = std::atoi(argv[++i]);
         else if (a == "--map" && i + 1 < argc) {
             std::string mv = argv[++i];
-            o.map = (mv == "erangel" || mv == "1") ? 1 : 0;
+            o.map = (mv == "city" || mv == "erangel" || mv == "1") ? 1 : 0;
         }
     }
     return o;
@@ -506,7 +515,7 @@ int main(int argc, char **argv) {
     Settings settings;
     settings.Load();
     if (!cli.name.empty()) settings.playerName = cli.name;
-    if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 1024);
+    if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 100000);
     if (cli.map >= 0) settings.mapId = cli.map;
 
     SetTraceLogLevel(LOG_WARNING);
@@ -718,7 +727,72 @@ void main()
     std::map<uint32_t, PlayerEnt> ents;
     std::map<uint64_t, uint32_t> peerToId;
     std::vector<BotBrain> bots;
+    uint32_t nextBotSlot = 0; // monotonic bot-slot allocator (console addbot)
     PlayerBody localBody;
+    // ---- Client prediction (remote clients only) ----------------------------
+    // Local sim runs at a fixed 60 Hz; every input is remembered so the
+    // host's acked state can be rolled back to and replayed (Source-style).
+    struct InputRec {
+        uint32_t seq = 0;
+        MoveInput in;
+        float yaw = 0, pitch = 0;
+        int8_t lean = 0, vehThr = 0, vehSteer = 0;
+        bool vehBrake = false;
+    };
+    std::deque<InputRec> inputHistory;
+    uint32_t inputSeq = 0;
+    uint32_t lastAckProcessed = 0;
+    float predAccum = 0.0f;
+    float predHostAccum = 0.0f;
+    float leanVal = 0.0f; // local player lean (-1..1), drives peek camera
+    struct RemoteInputState {
+        uint32_t lastApplied = 0;
+        std::map<uint32_t, NetInputMsg> pending;
+        NetInputMsg lastInput;
+        bool hasLast = false;
+        int8_t vehThr = 0, vehSteer = 0;
+        bool vehBrake = false;
+    };
+    std::unordered_map<uint32_t, RemoteInputState> remoteInputs;
+
+    // ---- Vehicles (host-authoritative; clients predict the one they drive) --
+    std::vector<Vehicle> vehicles;
+    int drivingVehicle = -1;   // index into vehicles, -1 = on foot
+    double lastVehicleSyncAt = 0.0;
+    float vehThrottle = 0.0f, vehSteer = 0.0f; // local driving inputs (this frame)
+    bool touchMode = false; // true once touch input is seen (Android on-screen controls)
+    struct TouchControls {
+        int moveId = -1, lookId = -1;
+        Vector2 moveOrigin{0, 0}, lookLast{0, 0}, moveVec{0, 0};
+        bool fire = false, jump = false, interactQueued = false, reloadQueued = false;
+        int prevIds[12] = {};
+        int prevCount = 0;
+    };
+    TouchControls touch;
+    bool touchCrouch = false;    // crouch button toggles
+#if defined(PLATFORM_ANDROID)
+    bool androidAutoStarted = false; // Android boots straight into a bot match
+#endif
+
+    auto InitVehiclesFromMap = [&]() {
+        vehicles.clear();
+        for (size_t i = 0; i < map.vehicles.size(); i++) {
+            Vehicle v;
+            v.id = static_cast<uint8_t>(i);
+            v.pos = map.vehicles[i].pos;
+            v.pos.y = GroundTopAt(map, v.pos.x, v.pos.z, kVehicleHalf, v.pos.y);
+            v.yaw = map.vehicles[i].yaw;
+            v.colorIdx = map.vehicles[i].colorIdx;
+            v.renderPos = v.pos;
+            v.renderYaw = v.yaw;
+            vehicles.push_back(v);
+        }
+        drivingVehicle = -1;
+    };
+    auto AckSeqFor = [&](uint32_t id) -> uint32_t {
+        auto it = remoteInputs.find(id);
+        return it == remoteInputs.end() ? 0 : it->second.lastApplied;
+    };
     localBody.pos = map.spawns[0];
 
     // ---- Weapon inventory (local player) -----------------------------------
@@ -748,6 +822,12 @@ void main()
     std::map<uint32_t, double> recentOwnShots;
 
     float recoil = 0.0f;
+    float recoilPitchOff = 0.0f, recoilYawOff = 0.0f; // springy camera recoil (rad)
+    float bloom = 0.0f;        // current extra spread from sustained fire (rad)
+    float gunKick = 0.0f;      // viewmodel kick spring
+    int burstShotIdx = 0;
+    double lastShotAtTime = -10.0;
+    float landDip = 0.0f;      // camera landing dip (m)
     float muzzleTimer = 0.0f;
     // Own-footstep stride state (remote ents carry theirs in PlayerEnt).
     Vec3 localStepAnchor{};
@@ -824,6 +904,7 @@ void main()
         if (id != currentMapId) {
             map = BuildMap(id);
             currentMapId = id;
+            InitVehiclesFromMap();
         }
         transport->SetAdvertisedMap(map.name);
     };
@@ -861,6 +942,13 @@ void main()
         localStepLeft = true;
         shakeAmp = 0.0f;
         recoil = 0.0f;
+        recoilPitchOff = 0.0f;
+        recoilYawOff = 0.0f;
+        bloom = 0.0f;
+        gunKick = 0.0f;
+        burstShotIdx = 0;
+        lastShotAtTime = -10.0;
+        landDip = 0.0f;
         muzzleTimer = 0.0f;
         hitmarkTimer = 0.0f;
         killmarkTimer = 0.0f;
@@ -869,28 +957,61 @@ void main()
         deathAt = -100.0;
         welcomeReceived = false;
         pendingSpawnId = 0;
+        nextBotSlot = 0;
+        inputHistory.clear();
+        inputSeq = 0;
+        lastAckProcessed = 0;
+        predAccum = 0.0f;
+        drivingVehicle = -1;
+        predHostAccum = 0.0f;
+        leanVal = 0.0f;
+        remoteInputs.clear();
     };
 
     auto EnemyPositions = [&](uint32_t exceptId) {
         std::vector<Vec3> out;
+        const bool manyEnts = ents.size() > 4096;
         for (auto &kv : ents) {
             if (kv.first == exceptId || !kv.second.alive) continue;
+            if (manyEnts && kv.second.isBot) continue; // players only at scale
             out.push_back(kv.second.id == localId ? localBody.pos : kv.second.body.pos);
         }
         return out;
     };
 
+    // Safe-spawn probe: free at the centre and at four side offsets (so the
+    // player doesn't materialise inside a wall edge), inside the world
+    // bounds, standing on the support surface below the spawn point.
+    auto SafeSpawnNear = [&](const Vec3 &base, float jitter) -> Vec3 {
+        const float lim = std::max(1.0f, map.halfSize - 2.5f);
+        std::uniform_real_distribution<float> jit(-jitter, jitter);
+        for (int t = 0; t < 10; t++) {
+            Vec3 cand{ClampF(base.x + (t == 0 ? 0.0f : jit(rng)), -lim, lim), 0.0f,
+                      ClampF(base.z + (t == 0 ? 0.0f : jit(rng)), -lim, lim)};
+            cand.y = GroundTopAt(map, cand.x, cand.z, kPlayerHalf, base.y);
+            if (BodyCollides(map, cand, kPlayerHeight)) continue;
+            if (BodyCollides(map, {cand.x + 0.8f, cand.y, cand.z}, kPlayerHeight)) continue;
+            if (BodyCollides(map, {cand.x - 0.8f, cand.y, cand.z}, kPlayerHeight)) continue;
+            if (BodyCollides(map, {cand.x, cand.y, cand.z + 0.8f}, kPlayerHeight)) continue;
+            if (BodyCollides(map, {cand.x, cand.y, cand.z - 0.8f}, kPlayerHeight)) continue;
+            return cand;
+        }
+        Vec3 safe = base;
+        safe.y = GroundTopAt(map, safe.x, safe.z, kPlayerHalf, base.y);
+        return safe;
+    };
+
     auto PickSpawnFor = [&](uint32_t selfId) -> Vec3 {
         int idx = PickSpawn(map, EnemyPositions(selfId));
-        Vec3 base = map.spawns[static_cast<size_t>(idx)];
-        // Jitter so hundreds of bots spawning at once don't stack on one point.
-        std::uniform_real_distribution<float> jit(-7.0f, 7.0f);
-        for (int t = 0; t < 8; t++) {
-            Vec3 cand{base.x + jit(rng), 0.0f, base.z + jit(rng)};
-            cand.y = 0.0f;
-            if (!BodyCollides(map, cand, kPlayerHeight)) return cand;
-        }
-        return base;
+        return SafeSpawnNear(map.spawns[static_cast<size_t>(idx)], 6.0f);
+    };
+
+    // Bulk bot spawns: round-robin over spawn points (O(1) per bot, unlike the
+    // farthest-from-enemies scan) so creating 100k bots stays fast.
+    auto DistributedSpawn = [&](int slot) -> Vec3 {
+        if (map.spawns.empty()) return {0, 0, 0};
+        const Vec3 &base = map.spawns[static_cast<size_t>(slot) % map.spawns.size()];
+        return SafeSpawnNear(base, 8.0f);
     };
 
     auto SpawnParticles = [&](const Vec3 &point, Color color, int count, float speed, float size) {
@@ -1051,6 +1172,8 @@ void main()
     hostRespawnEnt = [&](uint32_t id, const Vec3 &pos) {
         PlayerEnt *e = EntOf(id);
         if (!e) return;
+        for (Vehicle &v : vehicles)
+            if (v.driverId == id) v.driverId = 0;
         e->body.pos = pos;
         e->body.vel = {0, 0, 0};
         e->health = 100;
@@ -1067,7 +1190,9 @@ void main()
             if (IsAudioDeviceReady()) sfx.Play(sfx.spawn, settings.volume, 1.0f);
         }
         if (!offline) {
-            transport->Broadcast(MakeRespawn(id, pos, 100));
+            transport->Broadcast(MakeRespawn(id, pos, 100, AckSeqFor(id)));
+            if (auto itr = remoteInputs.find(id); itr != remoteInputs.end())
+                itr->second.pending.clear();
             BroadcastHealthSync(*e);
             transport->Broadcast(MakeWeaponSync(id, static_cast<uint8_t>(e->weapon), 0));
         }
@@ -1339,13 +1464,23 @@ void main()
         }
     };
 
+    auto ApplyBotSkill = [&](BotBrain &brain, int level) {
+        const BotSkillPreset &pr = BotSkillPresetOf(level);
+        brain.reactionMul = pr.reactionMul * brain.skillJitter;
+        brain.aimErrMul = pr.aimErrMul * brain.skillJitter;
+        brain.fireMul = pr.fireMul;
+        brain.burstPauseMul = pr.burstPauseMul;
+        brain.burstShots = pr.burstShots;
+        brain.burstLeft = pr.burstShots;
+    };
+
     auto CreateBot = [&](int i) {
         static const char *botNames[] = {"BOT-Alpha", "BOT-Bravo", "BOT-Charlie", "BOT-Delta", "BOT-Echo"};
         PlayerEnt e;
         e.id = kBotIdBase + static_cast<uint32_t>(i);
         e.name = (i < 5) ? botNames[i] : "BOT-" + std::to_string(i + 1);
         e.isBot = true;
-        e.body.pos = PickSpawnFor(e.id);
+        e.body.pos = DistributedSpawn(i);
         e.renderPos = e.body.pos;
         e.body.yaw = std::atan2(-e.body.pos.x, e.body.pos.z);
         e.renderYaw = e.body.yaw;
@@ -1355,6 +1490,8 @@ void main()
         BotBrain b;
         b.id = e.id;
         b.waypoint = e.body.pos;
+        b.skillJitter = 0.85f + 0.30f * static_cast<float>(rng() % 100) / 100.0f;
+        ApplyBotSkill(b, settings.botSkill);
         bots.push_back(b);
     };
 
@@ -1441,7 +1578,27 @@ void main()
         }
     };
 
+    auto BroadcastVehicle = [&](const Vehicle &v) {
+        if (!isHost) return;
+        auto pkt = MakeVehicleSync(v.id, v.pos, v.yaw, v.speed, v.driverId);
+        for (auto &kv : peerToId) transport->SendToPeer(kv.first, pkt);
+    };
+
+    // Place a player on foot beside a vehicle (used on exit/respawn).
+    auto ExitVehicleAt = [&](PlayerBody &body, const Vehicle &v) {
+        Vec3 right = VehicleRight(v.yaw);
+        Vec3 spot = v.pos + right * 2.4f;
+        spot.y = GroundTopAt(map, spot.x, spot.z, kPlayerHalf, v.pos.y);
+        body.pos = spot;
+        body.vel = {0, 0, 0};
+        body.yaw = v.yaw;
+        body.grounded = true;
+    };
+
     auto HandleHostLeave = [&](uint32_t id) {
+        for (Vehicle &v : vehicles)
+            if (v.driverId == id) v.driverId = 0;
+        remoteInputs.erase(id);
         PlayerEnt *e = EntOf(id);
         if (!e) return;
         std::string name = e->name;
@@ -1472,10 +1629,27 @@ void main()
         }
         recentOwnShots[shotSeq] = now;
 
+        // Realistic recoil: pattern climb (part permanent, part springy
+        // camera offset) + bloom. Only hitscan guns use the pattern.
+        if (def.hitscan && def.recoilPitch > 0.0f) {
+            const double ft = GetTime();
+            if (ft - lastShotAtTime > 0.35) burstShotIdx = 0;
+            std::uniform_real_distribution<float> rd(-1.0f, 1.0f);
+            RecoilImpulse ri = RecoilForShot(def, burstShotIdx++, rd(rng));
+            const float retain = 0.25f;
+            localBody.pitch = ClampF(localBody.pitch + ri.pitch * retain, -1.45f, 1.45f);
+            localBody.yaw = WrapAngle(localBody.yaw + ri.yaw * retain);
+            recoilPitchOff += ri.pitch * (1.0f - retain);
+            recoilYawOff += ri.yaw * (1.0f - retain);
+            bloom = std::min(def.bloomMax, bloom + def.bloomPerShot);
+            gunKick = std::min(1.5f, gunKick + 0.10f + ri.pitch * 30.0f);
+            lastShotAtTime = ft;
+        }
         Vec3 eye = localBody.Eye();
-        Vec3 dir = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
+        Vec3 dir = ForwardFromYawPitch(localBody.yaw + recoilYawOff,
+                                       localBody.pitch + recoilPitchOff);
         float hSpeed = std::sqrt(localBody.vel.x * localBody.vel.x + localBody.vel.z * localBody.vel.z);
-        float spread = def.baseSpread + hSpeed * 0.0012f + (!localBody.grounded ? 0.012f : 0.0f) -
+        float spread = def.baseSpread + bloom + hSpeed * 0.0012f + (!localBody.grounded ? 0.012f : 0.0f) -
                        (localBody.crouch ? 0.002f : 0.0f);
         if (spread < 0.0f) spread = 0.0f;
         std::uniform_real_distribution<float> sd(-1.0f, 1.0f);
@@ -1587,20 +1761,73 @@ void main()
                 AddFeed(name + " joined", Color{170, 230, 170, 255});
                 break;
             }
-            case Pkt::PlayerState: {
+            case Pkt::VehicleAction: {
+                if (!isHost) break;
+                VehicleActionMsg va;
+                if (ParseVehicleAction(msg.data, va)) {
+                    Vehicle *v = va.vehicleId < vehicles.size()
+                                     ? &vehicles[va.vehicleId] : nullptr;
+                    auto pit = peerToId.find(msg.peer);
+                    PlayerEnt *actor = pit != peerToId.end() ? EntOf(pit->second) : nullptr;
+                    if (v && actor && actor->alive) {
+                        if (va.action == 0) { // enter
+                            if (v->driverId == 0 &&
+                                Length(actor->body.pos - v->pos) < 4.5f) {
+                                v->driverId = pit->second;
+                                actor->body.vel = {0, 0, 0};
+                                BroadcastVehicle(*v);
+                            }
+                        } else { // exit
+                            if (v->driverId == pit->second) {
+                                v->driverId = 0;
+                                ExitVehicleAt(actor->body, *v);
+                                BroadcastVehicle(*v);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case Pkt::VehicleSync: {
+                if (isHost) break;
+                VehicleSyncMsg vs;
+                if (ParseVehicleSync(msg.data, vs)) {
+                    if (vs.id >= vehicles.size())
+                        vehicles.resize(static_cast<size_t>(vs.id) + 1);
+                    Vehicle &v = vehicles[vs.id];
+                    v.id = vs.id;
+                    if (vs.driverId == localId) {
+                        drivingVehicle = vs.id;
+                        float err = Length(v.pos - vs.pos);
+                        if (err > 3.0f) v.pos = vs.pos;
+                        else v.pos = LerpVec(v.pos, vs.pos, 0.5f);
+                        v.yaw = std::abs(WrapAngle(vs.yaw - v.yaw)) > 0.3f
+                                    ? vs.yaw : AngleDamp(v.yaw, vs.yaw, 10.0f, 0.1f);
+                        v.speed = vs.speed;
+                    } else {
+                        if (drivingVehicle == static_cast<int>(vs.id)) drivingVehicle = -1;
+                        v.pos = vs.pos;
+                        v.yaw = vs.yaw;
+                        v.speed = vs.speed;
+                    }
+                    v.driverId = vs.driverId;
+                }
+                break;
+            }
+            case Pkt::Input: {
+                // Client-predicted movement: the host queues inputs and
+                // simulates remote players itself (fixed-step), acking the
+                // last applied seq in PlayerState for client rollback.
                 auto it = peerToId.find(msg.peer);
                 if (it == peerToId.end()) break;
-                PlayerStateMsg st;
-                if (!ParsePlayerState(msg.data, st)) break;
-                PlayerEnt *e = EntOf(it->second);
-                if (!e) break;
-                e->body.pos = st.pos;
-                e->body.vel = st.vel;
-                e->body.yaw = st.yaw;
-                e->body.pitch = st.pitch;
-                e->body.grounded = (st.flags & kStateGrounded) != 0;
-                e->body.crouch = (st.flags & kStateCrouch) != 0;
-                e->lastSeen = now;
+                NetInputMsg ni;
+                if (!ParseInput(msg.data, ni)) break;
+                RemoteInputState &rst = remoteInputs[it->second];
+                if (ni.seq > rst.lastApplied && rst.pending.count(ni.seq) == 0) {
+                    rst.pending[ni.seq] = ni;
+                    if (rst.pending.size() > 240) rst.pending.erase(rst.pending.begin());
+                }
+                if (PlayerEnt *e = EntOf(it->second)) e->lastSeen = now;
                 break;
             }
             case Pkt::Shot: {
@@ -1695,9 +1922,42 @@ void main()
             PlayerStateMsg st;
             if (!ParsePlayerState(msg.data, st)) break;
             if (st.id == localId) {
-                // Reconcile extreme drift (e.g. right after joining).
-                if (Length(st.pos - localBody.pos) > 4.0f && welcomeReceived) {
-                    localBody.pos = st.pos;
+                // Prediction reconciliation: roll back to the authoritative
+                // state the host acked, replay newer inputs (identical
+                // fixed-step sim), then blend any residual error.
+                if (welcomeReceived && st.ackSeq != 0 && st.ackSeq >= lastAckProcessed) {
+                    int foundAt = -1;
+                    for (int i = 0; i < static_cast<int>(inputHistory.size()); i++)
+                        if (inputHistory[static_cast<size_t>(i)].seq == st.ackSeq) { foundAt = i; break; }
+                    if (foundAt >= 0) {
+                        Vec3 predicted = localBody.pos;
+                        localBody.pos = st.pos;
+                        localBody.vel = st.vel;
+                        localBody.yaw = st.yaw;
+                        localBody.pitch = st.pitch;
+                        localBody.grounded = (st.flags & kStateGrounded) != 0;
+                        localBody.crouch = (st.flags & kStateCrouch) != 0;
+                        localBody.swimming = (st.flags & kStateSwimming) != 0;
+                        for (int i = foundAt + 1; i < static_cast<int>(inputHistory.size()); i++) {
+                            const InputRec &rec = inputHistory[static_cast<size_t>(i)];
+                            localBody.yaw = rec.yaw;
+                            localBody.pitch = rec.pitch;
+                            StepBody(localBody, rec.in, kPredStep, map);
+                        }
+                        Vec3 corr = localBody.pos - predicted;
+                        if (LengthSq(corr) > 4.0f) {
+                            // large divergence: accept the replayed state
+                        } else {
+                            localBody.pos = predicted + corr * 0.5f;
+                        }
+                        while (!inputHistory.empty() && inputHistory.front().seq <= st.ackSeq)
+                            inputHistory.pop_front();
+                        lastAckProcessed = st.ackSeq;
+                    } else if (Length(st.pos - localBody.pos) > 4.0f) {
+                        localBody.pos = st.pos;
+                        localBody.vel = st.vel;
+                        lastAckProcessed = st.ackSeq;
+                    }
                 }
                 break;
             }
@@ -1724,6 +1984,8 @@ void main()
             e->body.pitch = st.pitch;
             e->body.grounded = (st.flags & kStateGrounded) != 0;
             e->body.crouch = (st.flags & kStateCrouch) != 0;
+            e->body.swimming = (st.flags & kStateSwimming) != 0;
+            e->netLean = (st.flags & kStateLeanL) ? -100 : ((st.flags & kStateLeanR) ? 100 : 0);
             e->alive = (st.flags & kStateAlive) != 0;
             e->lastSeen = now;
             break;
@@ -1804,6 +2066,9 @@ void main()
                 }
                 localBody.pos = rs.pos;
                 localBody.vel = {0, 0, 0};
+                inputHistory.clear();
+                lastAckProcessed = rs.ackSeq;
+                predAccum = 0.0f;
                 ResetLocalWeapons();
                 deathAt = -100.0;
                 if (PlayerEnt *me = EntOf(localId)) {
@@ -1933,6 +2198,63 @@ void main()
     };
 
     // ---- Bot simulation (host only) ---------------------------------------------
+    // Host: step remote clients from their queued inputs at a fixed 60 Hz
+    // (the same cadence clients predict with), repeating the last input
+    // across packet loss. Acked seq is reported back in PlayerState.
+    auto SimulateRemoteClients = [&](float dt) {
+        predHostAccum += dt;
+        int steps = 0;
+        while (predHostAccum >= kPredStep && steps < 5) {
+            predHostAccum -= kPredStep;
+            steps++;
+            for (auto &kv : remoteInputs) {
+                PlayerEnt *e = EntOf(kv.first);
+                if (!e || !e->alive) continue;
+                RemoteInputState &rst = kv.second;
+                while (!rst.pending.empty() && rst.pending.begin()->first <= rst.lastApplied)
+                    rst.pending.erase(rst.pending.begin());
+                NetInputMsg cur;
+                auto it = rst.pending.find(rst.lastApplied + 1);
+                if (it != rst.pending.end()) {
+                    cur = it->second;
+                    rst.pending.erase(it);
+                    rst.lastApplied = cur.seq;
+                    rst.lastInput = cur;
+                    rst.hasLast = true;
+                } else if (rst.hasLast) {
+                    cur = rst.lastInput; // loss: repeat (ack does not advance)
+                } else {
+                    continue;
+                }
+                e->body.yaw = cur.yaw;
+                e->body.pitch = cur.pitch;
+                e->netLean = cur.lean;
+                rst.vehThr = cur.vehThr;
+                rst.vehSteer = cur.vehSteer;
+                rst.vehBrake = (cur.buttons & kInBrake) != 0;
+                MoveInput mi;
+                mi.wishDir = {cur.wishX, 0, cur.wishZ};
+                mi.jump = (cur.buttons & kInJump) != 0;
+                mi.crouch = (cur.buttons & kInCrouch) != 0;
+                mi.speedMul = (cur.buttons & kInSprint) ? kSprintMul : 1.0f;
+                StepBody(e->body, mi, kPredStep, map);
+            }
+        }
+        if (steps >= 5) predHostAccum = 0.0f;
+    };
+
+    // Client: send one predicted input (plus redundancy of the previous one).
+    auto SendInput = [&](const InputRec &rec) {
+        uint8_t buttons = 0;
+        if (rec.in.jump) buttons |= kInJump;
+        if (rec.in.crouch) buttons |= kInCrouch;
+        if (rec.in.speedMul > 1.05f) buttons |= kInSprint;
+        if (rec.vehBrake) buttons |= kInBrake;
+        transport->SendToHost(MakeInput(rec.seq, rec.yaw, rec.pitch, rec.in.wishDir.x,
+                                        rec.in.wishDir.z, buttons, rec.lean, rec.vehThr,
+                                        rec.vehSteer));
+    };
+
     auto SimulateBots = [&](float dt) {
         const float W = std::max(0.0f, map.halfSize - 24.0f);
         std::uniform_real_distribution<float> posDist(-W, W);
@@ -1969,12 +2291,17 @@ void main()
                 brain.strafeTimer = 0.7f + static_cast<float>(rng() % 100) / 80.0f;
                 brain.strafeDir = (rng() % 2) ? 1.0f : -1.0f;
             }
-            // Far from the host player nobody can see this bot: physics at
-            // 1/3 rate (batched dt keeps its speed unchanged).
-            bool farBot = LengthSq(ent->body.pos - localBody.pos) > 300.0f * 300.0f;
-            if (farBot && ((simFrame + static_cast<int>(brain.id % 3u)) % 3 != 0)) {
-                brain.scanTimer -= dt;
-                continue;
+            // Distance tiers from the host player: near bots tick every
+            // frame, mid every 3rd, far every 10th (batched dt). This is
+            // what lets the host hold six-figure bot counts: most bots are
+            // far away most of the time.
+            {
+                const float distSq = LengthSq(ent->body.pos - localBody.pos);
+                const int period = distSq > 900.0f * 900.0f ? 10 : (distSq > 300.0f * 300.0f ? 3 : 1);
+                if (period > 1 && ((simFrame + static_cast<int>(brain.id % 7u)) % period) != 0) {
+                    brain.scanTimer -= dt;
+                    continue;
+                }
             }
             float stepDt = brain.simDt;
             brain.simDt = 0.0f;
@@ -1983,7 +2310,8 @@ void main()
             // with line of sight, searched only in nearby cells (<= ~110 m).
             brain.scanTimer -= dt;
             if (brain.scanTimer <= 0.0f) {
-                brain.scanTimer = 0.16f + static_cast<float>(brain.id % 5u) * 0.008f;
+                brain.scanTimer =
+                    (0.16f + static_cast<float>(brain.id % 5u) * 0.008f) * brain.reactionMul;
                 PlayerEnt *best = nullptr;
                 float bestDist = 1e9f;
                 Vec3 bp = ent->body.pos;
@@ -2030,6 +2358,7 @@ void main()
                 brain.seesTarget = false;
             }
             bool visible = target != nullptr && brain.seesTarget;
+            if (!visible) brain.burstLeft = brain.burstShots;
 
             MoveInput input;
             input.speedMul = 0.92f;
@@ -2049,12 +2378,18 @@ void main()
                 input.wishDir = wish;
                 brain.fireTimer -= dt;
                 if (brain.fireTimer <= 0.0f && dist < 42.0f) {
-                    brain.fireTimer = 0.75f + static_cast<float>(rng() % 100) / 140.0f;
+                    if (--brain.burstLeft <= 0) {
+                        brain.burstLeft = brain.burstShots;
+                        brain.fireTimer = (0.55f + static_cast<float>(rng() % 100) / 140.0f) *
+                                          brain.fireMul * brain.burstPauseMul;
+                    } else {
+                        brain.fireTimer = 0.115f; // intra-burst (M4 cyclic)
+                    }
                     brain.seq++;
                     Vec3 eye = ent->body.Eye();
                     Vec3 chest = oPos + Vec3{0, 1.25f, 0};
                     Vec3 aim = Normalize(chest - eye);
-                    float err = ClampF(dist * 0.0016f, 0.010f, 0.055f);
+                    float err = ClampF(dist * 0.0016f, 0.010f, 0.055f) * brain.aimErrMul;
                     aim = Normalize(aim + Vec3{coneDist(rng) * err, coneDist(rng) * err * 0.6f,
                                                coneDist(rng) * err});
                     hostValidateShot(ent->id, eye, aim, brain.seq, WeaponId::M4);
@@ -2122,6 +2457,7 @@ void main()
             AddConsoleLine("  heal              full health / respawn if dead (host/offline)");
             AddConsoleLine("  kill              suicide (host/offline)");
             AddConsoleLine("  addbot [n]        add n bots (host/offline)");
+          AddConsoleLine("  botskill <level>  novice|average|veteran|elite (host)");
             AddConsoleLine("  map / version / echo <text> / clear");
         } else if (cmd == "clear") {
             consoleLog.clear();
@@ -2194,6 +2530,30 @@ void main()
                     AddConsoleLine("RIP.", 2);
                 }
             } else AddConsoleLine("No local player yet.", 3);
+        } else if (cmd == "botskill") {
+            if (!isHost) { hostOnly(); }
+            else {
+                int level = -1;
+                if (arg == "novice") level = 0;
+                else if (arg == "average") level = 1;
+                else if (arg == "veteran") level = 2;
+                else if (arg == "elite") level = 3;
+                else if (!arg.empty() && std::isdigit(static_cast<unsigned char>(arg[0])))
+                    level = std::atoi(arg.c_str());
+                if (level < 0 || level >= kBotSkillCount) {
+                    AddConsoleLine(std::string("Bot skill: ") +
+                                       BotSkillPresetOf(settings.botSkill).name +
+                                       " (usage: botskill novice|average|veteran|elite)",
+                                   1);
+                } else {
+                    settings.botSkill = level;
+                    settings.Save();
+                    for (BotBrain &b : bots) ApplyBotSkill(b, level);
+                    AddConsoleLine(std::string("Bot skill set to ") +
+                                       BotSkillPresetOf(level).name + ".",
+                                   1);
+                }
+            }
         } else if (cmd == "addbot") {
             if (!isHost) { hostOnly(); }
             else {
@@ -2205,8 +2565,8 @@ void main()
                 n = std::min(n, static_cast<int>(kMaxBots));
                 int added = 0;
                 while (added < n && bots.size() < kMaxBots) {
-                    uint32_t slot = 0;
-                    while (EntOf(kBotIdBase + slot)) slot++;
+                    uint32_t slot = nextBotSlot++;
+                    while (EntOf(kBotIdBase + slot)) slot = nextBotSlot++;
                     CreateBot(static_cast<int>(slot));
                     added++;
                     if (!offline) {
@@ -2236,6 +2596,13 @@ void main()
     // ---- CLI convenience starts ---------------------------------------------------
     if (cli.offline) {
         StartOffline(settings.bots);
+#if defined(PLATFORM_ANDROID)
+    } else if (!androidAutoStarted) {
+        // Android build: offline with bots and on-screen controls.
+        androidAutoStarted = true;
+        touchMode = true;
+        StartOffline(settings.bots);
+#endif
     } else if (cli.host) {
         std::string err;
         StartHostGame(displayName + "'s server", settings.bots, err);
@@ -2375,11 +2742,80 @@ void main()
         if (inGame && isHost && localEnt) {
             // Sync own ent with the local body.
             localEnt->body = localBody;
+            localEnt->netLean = static_cast<int8_t>(std::lround(ClampF(leanVal, -1.0f, 1.0f) * 100.0f));
+            localEnt->leanVal = leanVal;
             localEnt->renderPos = localBody.pos;
             localEnt->renderYaw = localBody.yaw;
 
             if (!paused) {
+                if (!offline) SimulateRemoteClients(dt);
                 SimulateBots(dt);
+                // Vehicles: step each with its driver's input (host player
+                // keys, or the latest input packet for remote drivers).
+                for (Vehicle &v : vehicles) {
+                    VehicleInput vi;
+                    if (v.driverId == localId) {
+                        vi.throttle = vehThrottle;
+                        vi.steer = vehSteer;
+                        vi.brake = (settings.jumpKey > 0 && IsKeyDown(settings.jumpKey));
+                    } else if (v.driverId != 0) {
+                        auto rit = remoteInputs.find(v.driverId);
+                        if (rit != remoteInputs.end()) {
+                            vi.throttle = static_cast<float>(rit->second.vehThr) / 127.0f;
+                            vi.steer = static_cast<float>(rit->second.vehSteer) / 127.0f;
+                            vi.brake = rit->second.vehBrake;
+                        }
+                    }
+                    StepVehicle(v, vi, dt, map);
+                    if (v.driverId == localId) {
+                        localBody.pos = v.pos;
+                        localBody.vel = VehicleForward(v.yaw) * v.speed;
+                        localBody.grounded = true;
+                        localBody.swimming = false;
+                        localBody.crouch = false;
+                        if (localEnt) localEnt->body = localBody;
+                    }
+                    // Push players out of the footprint; fast impacts ram.
+                    for (auto &kv : ents) {
+                        PlayerEnt &e = kv.second;
+                        if (!e.alive || e.id == v.driverId || e.body.noclip) continue;
+                        Vec3 d = e.body.pos - v.pos;
+                        d.y = 0.0f;
+                        if (LengthSq(d) > 2.4f * 2.4f) continue;
+                        if (std::abs(e.body.pos.y - v.pos.y) > 1.6f) continue;
+                        Vec3 push = LengthSq(d) > 0.001f ? Normalize(d) : Vec3{1, 0, 0};
+                        e.body.pos.x = v.pos.x + push.x * 2.4f;
+                        e.body.pos.z = v.pos.z + push.z * 2.4f;
+                        if (e.id == localId) localBody.pos = e.body.pos;
+                        if (std::abs(v.speed) > 8.0f && v.ramCooldown <= 0.0f) {
+                            v.ramCooldown = 0.6f;
+                            Vec3 fwd = VehicleForward(v.yaw);
+                            e.body.vel += fwd * (v.speed * 0.7f) + Vec3{0, 5.0f, 0};
+                            float dmg = 35.0f;
+                            e.health -= dmg;
+                            e.hitFlash = 0.25f;
+                            if (v.driverId != 0) AddFeed(ents[v.driverId].name + " ran over " + e.name,
+                                                         Color{255, 190, 120, 255});
+                            if (e.health <= 0.0f) {
+                                e.alive = false;
+                                e.respawnAt = now + 3.0;
+                                if (v.driverId != 0) {
+                                    ents[v.driverId].kills++;
+                                    AddFeed(ents[v.driverId].name + " splattered " + e.name,
+                                            Color{255, 150, 110, 255});
+                                }
+                                BroadcastHealthSync(e);
+                            } else {
+                                BroadcastHealthSync(e);
+                            }
+                        }
+                    }
+                }
+                if (now - lastVehicleSyncAt > 0.12) {
+                    lastVehicleSyncAt = now;
+                    for (const Vehicle &v : vehicles)
+                        if (v.driverId != 0 || v.speed != 0.0f) BroadcastVehicle(v);
+                }
                 StepHostRockets(dt);
                 HostPickupCheck();
             }
@@ -2412,8 +2848,12 @@ void main()
                         if (e.body.grounded) flags |= kStateGrounded;
                         if (e.body.crouch) flags |= kStateCrouch;
                         if (e.alive) flags |= kStateAlive;
+                        if (e.body.swimming) flags |= kStateSwimming;
+                        if (e.netLean < -25) flags |= kStateLeanL;
+                        else if (e.netLean > 25) flags |= kStateLeanR;
                         transport->SendToPeer(pr.first, MakePlayerState(e.id, e.body.pos, e.body.vel,
-                                                                        e.body.yaw, e.body.pitch, flags));
+                                                                        e.body.yaw, e.body.pitch, flags,
+                                                                        AckSeqFor(e.id)));
                     }
                 }
                 for (auto &r : hostRockets) {
@@ -2444,16 +2884,7 @@ void main()
         // ---- Client bookkeeping ----
         if (state == AppState::InGame || state == AppState::Paused) {
             if (!isHost && !offline && welcomeReceived) {
-                stateTimer -= dt;
-                if (stateTimer <= 0.0) {
-                    stateTimer = kStateSendInterval;
-                    uint8_t flags = 0;
-                    if (localBody.grounded) flags |= kStateGrounded;
-                    if (localBody.crouch) flags |= kStateCrouch;
-                    if (localAlive) flags |= kStateAlive;
-                    transport->SendToHost(MakePlayerState(localId, localBody.pos, localBody.vel,
-                                                          localBody.yaw, localBody.pitch, flags));
-                }
+                // Movement inputs are sent from the fixed-step sim below.
                 pingTimer -= dt;
                 if (pingTimer <= 0.0) {
                     pingTimer = 1.0f;
@@ -2481,6 +2912,104 @@ void main()
                 localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens);
                 localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens,
                                          -1.45f, 1.45f);
+            }
+
+            // Touch controls: left-thumb stick to move, right-thumb drag to
+            // look, on-screen buttons for fire/jump/crouch/reload/drive/pause.
+            {
+                const int tc = GetTouchPointCount();
+                if (tc > 0) touchMode = true;
+                if (touchMode) {
+                    const float tsw = static_cast<float>(GetScreenWidth());
+                    const float tsh = static_cast<float>(GetScreenHeight());
+                    touch.fire = false;
+                    touch.jump = false;
+                    bool moveSeen = false, lookSeen = false;
+                    const Vector2 fireC{tsw - 92.0f, tsh - 150.0f};
+                    const Vector2 jumpC{tsw - 202.0f, tsh - 104.0f};
+                    const Vector2 crouchC{tsw - 92.0f, tsh - 268.0f};
+                    const Vector2 reloadC{tsw - 202.0f, tsh - 234.0f};
+                    const Vector2 driveC{tsw - 92.0f, tsh - 386.0f};
+                    const Vector2 pauseC{tsw - 44.0f, 44.0f};
+                    auto inBtn = [](const Vector2 &pos, const Vector2 &c, float r) {
+                        const float dx = pos.x - c.x, dy = pos.y - c.y;
+                        return dx * dx + dy * dy <= r * r;
+                    };
+                    for (int i = 0; i < tc; i++) {
+                        const int id = GetTouchPointId(i);
+                        const Vector2 pos = GetTouchPosition(i);
+                        bool began = true;
+                        for (int j = 0; j < touch.prevCount; j++)
+                            if (touch.prevIds[j] == id) began = false;
+                        bool onButton = true;
+                        if (inBtn(pos, fireC, 52.0f)) {
+                            touch.fire = true;
+                        } else if (inBtn(pos, jumpC, 44.0f)) {
+                            touch.jump = true;
+                        } else if (inBtn(pos, crouchC, 38.0f)) {
+                            if (began) touchCrouch = !touchCrouch;
+                        } else if (inBtn(pos, reloadC, 36.0f)) {
+                            if (began) touch.reloadQueued = true;
+                        } else if (inBtn(pos, driveC, 40.0f)) {
+                            if (began) touch.interactQueued = true;
+                        } else if (inBtn(pos, pauseC, 30.0f)) {
+                            if (began) paused = !paused;
+                        } else {
+                            onButton = false;
+                        }
+                        if (!onButton) {
+                            if (pos.x < tsw * 0.45f) {
+                                if (began && touch.moveId < 0) {
+                                    touch.moveId = id;
+                                    touch.moveOrigin = pos;
+                                    touch.moveVec = {0, 0};
+                                }
+                                if (id == touch.moveId) {
+                                    moveSeen = true;
+                                    Vector2 v{pos.x - touch.moveOrigin.x,
+                                              pos.y - touch.moveOrigin.y};
+                                    const float len = std::sqrt(v.x * v.x + v.y * v.y);
+                                    const float maxLen = 62.0f;
+                                    if (len > maxLen) { v.x *= maxLen / len; v.y *= maxLen / len; }
+                                    touch.moveVec = {v.x / maxLen, v.y / maxLen};
+                                }
+                            } else {
+                                if (began && touch.lookId < 0) {
+                                    touch.lookId = id;
+                                    touch.lookLast = pos;
+                                }
+                                if (id == touch.lookId) {
+                                    lookSeen = true;
+                                    const float dx = pos.x - touch.lookLast.x;
+                                    const float dy = pos.y - touch.lookLast.y;
+                                    if (!paused && localAlive && !consoleOpen) {
+                                        localBody.yaw = WrapAngle(localBody.yaw +
+                                            dx * 0.0046f * settings.mouseSens);
+                                        localBody.pitch = ClampF(localBody.pitch -
+                                            dy * 0.0046f * settings.mouseSens, -1.45f, 1.45f);
+                                    }
+                                    touch.lookLast = pos;
+                                }
+                            }
+                        }
+                    }
+                    if (!moveSeen && touch.moveId >= 0) {
+                        // stick released if its id vanished from the touch list
+                        bool alive = false;
+                        for (int i = 0; i < tc; i++)
+                            if (GetTouchPointId(i) == touch.moveId) alive = true;
+                        if (!alive) { touch.moveId = -1; touch.moveVec = {0, 0}; }
+                    }
+                    if (!lookSeen && touch.lookId >= 0) {
+                        bool alive = false;
+                        for (int i = 0; i < tc; i++)
+                            if (GetTouchPointId(i) == touch.lookId) alive = true;
+                        if (!alive) touch.lookId = -1;
+                    }
+                    touch.prevCount = std::min(tc, 12);
+                    for (int i = 0; i < touch.prevCount; i++)
+                        touch.prevIds[i] = GetTouchPointId(i);
+                }
             }
 
             // Chat input (real players only: disabled offline, bots never chat).
@@ -2533,16 +3062,137 @@ void main()
                 if (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN)) wish -= fwd;
                 if (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) wish += right;
                 if (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) wish -= right;
-                bool sprint = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+                bool sprint = settings.sprintKey > 0 && IsKeyDown(settings.sprintKey);
                 input.wishDir = wish;
                 input.speedMul = sprint ? kSprintMul : 1.0f;
-                input.jump = IsKeyPressed(KEY_SPACE) || IsKeyDown(KEY_SPACE);
-                input.crouch = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
-                               IsKeyDown(KEY_C);
+                input.jump = settings.jumpKey > 0 &&
+                             (IsKeyPressed(settings.jumpKey) || IsKeyDown(settings.jumpKey));
+                input.crouch = settings.crouchKey > 0 && IsKeyDown(settings.crouchKey);
+            }
+            if (touchMode && localAlive && !chatting && !consoleOpen) {
+                if (touch.jump) input.jump = true;
+                if (touchCrouch) input.crouch = true;
+                if (drivingVehicle < 0) {
+                    const float mvx = touch.moveVec.x, mvy = touch.moveVec.y;
+                    const float mag = std::sqrt(mvx * mvx + mvy * mvy);
+                    if (mag > 0.12f) {
+                        Vec3 fwd{std::sin(localBody.yaw), 0.0f, -std::cos(localBody.yaw)};
+                        Vec3 right = RightFromYaw(localBody.yaw);
+                        input.wishDir = fwd * (-mvy) + right * mvx;
+                        input.speedMul = mag > 0.92f ? kSprintMul : 1.0f;
+                    }
+                }
+            }
+            // Peek/lean toward Q/E (remappable later): smoothed, drives the
+            // camera offset/roll and the network lean value.
+            {
+                float leanTarget = 0.0f;
+                if (!chatting && !consoleOpen && localAlive) {
+                    if (settings.leanRightKey > 0 && IsKeyDown(settings.leanRightKey)) leanTarget += 1.0f;
+                    if (settings.leanLeftKey > 0 && IsKeyDown(settings.leanLeftKey)) leanTarget -= 1.0f;
+                }
+                leanVal += (leanTarget - leanVal) * (1.0f - std::exp(-10.0f * dt));
+            }
+            // Driving inputs: W/S throttle, A/D steer, Space brake, F enter/exit.
+            vehThrottle = 0.0f;
+            vehSteer = 0.0f;
+            if (localAlive && !chatting && !consoleOpen) {
+                if ((settings.interactKey > 0 && IsKeyPressed(settings.interactKey)) ||
+                    touch.interactQueued) {
+                    touch.interactQueued = false;
+                    if (drivingVehicle >= 0) {
+                        Vehicle &v = vehicles[static_cast<size_t>(drivingVehicle)];
+                        v.driverId = 0;
+                        ExitVehicleAt(localBody, v);
+                        drivingVehicle = -1;
+                        if (isHost) BroadcastVehicle(v);
+                        else transport->SendToHost(MakeVehicleAction(1, v.id));
+                    } else {
+                        int best = -1;
+                        float bestD2 = 4.0f * 4.0f;
+                        for (size_t i = 0; i < vehicles.size(); i++) {
+                            if (vehicles[i].driverId != 0 && vehicles[i].driverId != localId) continue;
+                            float d2 = LengthSq(vehicles[i].pos - localBody.pos);
+                            if (d2 < bestD2) { bestD2 = d2; best = static_cast<int>(i); }
+                        }
+                        if (best >= 0) {
+                            Vehicle &v = vehicles[static_cast<size_t>(best)];
+                            v.driverId = localId;
+                            drivingVehicle = best;
+                            localBody.vel = {0, 0, 0};
+                            if (isHost) BroadcastVehicle(v);
+                            else transport->SendToHost(MakeVehicleAction(0, v.id));
+                        }
+                    }
+                }
+                if (drivingVehicle >= 0) {
+                    if (IsKeyDown(KEY_W)) vehThrottle += 1.0f;
+                    if (IsKeyDown(KEY_S)) vehThrottle -= 1.0f;
+                    if (IsKeyDown(KEY_D)) vehSteer += 1.0f;
+                    if (IsKeyDown(KEY_A)) vehSteer -= 1.0f;
+                    leanVal = 0.0f; // no peeking from the driver's seat
+                    if (touchMode) {
+                        vehThrottle += -touch.moveVec.y;
+                        vehSteer += touch.moveVec.x;
+                        vehThrottle = ClampF(vehThrottle, -1.0f, 1.0f);
+                        vehSteer = ClampF(vehSteer, -1.0f, 1.0f);
+                    }
+                }
             }
             if (localAlive) {
                 Vec3 prevLocalPos = localBody.pos;
-                StepBody(localBody, input, dt, map);
+                const float preStepVelY = localBody.vel.y;
+                const bool preStepGrounded = localBody.grounded;
+                if (drivingVehicle >= 0) {
+                    // Driven in the vehicle tick (host) / predicted above (client).
+                } else if (isHost || offline) {
+                    StepBody(localBody, input, dt, map);
+                } else {
+                    // Fixed-step prediction: simulate at 60 Hz regardless of
+                    // render rate and remember every input for rollback.
+                    predAccum += dt;
+                    int guard = 0;
+                    while (predAccum >= kPredStep && guard++ < 5) {
+                        predAccum -= kPredStep;
+                        InputRec rec;
+                        rec.seq = ++inputSeq;
+                        rec.in = input;
+                        rec.yaw = localBody.yaw;
+                        rec.pitch = localBody.pitch;
+                        rec.lean = static_cast<int8_t>(
+                            std::lround(ClampF(leanVal, -1.0f, 1.0f) * 100.0f));
+                        rec.vehThr = static_cast<int8_t>(std::lround(vehThrottle * 127.0f));
+                        rec.vehSteer = static_cast<int8_t>(std::lround(vehSteer * 127.0f));
+                        rec.vehBrake = (settings.jumpKey > 0 && IsKeyDown(settings.jumpKey));
+                        if (drivingVehicle >= 0 &&
+                            drivingVehicle < static_cast<int>(vehicles.size())) {
+                            VehicleInput vi;
+                            vi.throttle = vehThrottle;
+                            vi.steer = vehSteer;
+                            vi.brake = (settings.jumpKey > 0 && IsKeyDown(settings.jumpKey));
+                            StepVehicle(vehicles[static_cast<size_t>(drivingVehicle)], vi,
+                                         kPredStep, map);
+                            localBody.pos = vehicles[static_cast<size_t>(drivingVehicle)].pos;
+                            localBody.vel = VehicleForward(
+                                                vehicles[static_cast<size_t>(drivingVehicle)].yaw) *
+                                            vehicles[static_cast<size_t>(drivingVehicle)].speed;
+                            localBody.grounded = true;
+                            localBody.swimming = false;
+                            localBody.crouch = false;
+                        } else {
+                            StepBody(localBody, rec.in, kPredStep, map);
+                        }
+                        inputHistory.push_back(rec);
+                        SendInput(rec);
+                        if (inputHistory.size() >= 2)
+                            SendInput(inputHistory[inputHistory.size() - 2]); // redundancy
+                    }
+                    if (guard >= 5) predAccum = 0.0f;
+                    while (inputHistory.size() > 512) inputHistory.pop_front();
+                }
+                if (!preStepGrounded && localBody.grounded && !localBody.swimming)
+                    landDip = std::min(0.30f, std::max(0.0f, -preStepVelY) * 0.012f);
+                landDip *= std::exp(-7.0f * dt);
                 // Own footsteps: full volume for walking/sprinting, hushed when crouched.
                 float lhSpeed = std::sqrt(localBody.vel.x * localBody.vel.x +
                                           localBody.vel.z * localBody.vel.z);
@@ -2590,12 +3240,17 @@ void main()
             }
             {
                 const WeaponDef &def = CurDef();
-                if (IsKeyPressed(KEY_R) && reloadTimer <= 0.0f && def.magSize > 0 &&
+                if (((settings.reloadKey > 0 && IsKeyPressed(settings.reloadKey)) ||
+                     touch.reloadQueued) &&
+                    reloadTimer <= 0.0f && def.magSize > 0 &&
                     CurAmmo() < def.magSize && localAlive && !chatting && !consoleOpen) {
+                    touch.reloadQueued = false;
                     reloadTimer = def.reloadTime;
                     if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
                 }
-                bool firing = IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden() &&
+                touch.reloadQueued = false;
+                bool firing = ((IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden()) ||
+                                 (touchMode && touch.fire)) &&
                               localAlive && !chatting && !consoleOpen && reloadTimer <= 0.0f;
                 if (firing && fireCooldown <= 0.0f) {
                     if (localWeapon == WeaponId::Rpg) {
@@ -2627,6 +3282,14 @@ void main()
 
         // ---- FX / timers update ----
         recoil = std::max(0.0f, recoil - dt * 7.0f);
+        {
+            const WeaponDef &cd = CurDef();
+            const float dec = std::exp(-cd.recoilRecover * dt);
+            recoilPitchOff *= dec;
+            recoilYawOff *= dec;
+            gunKick *= std::exp(-9.0f * dt);
+            bloom *= std::exp(-4.0f * dt);
+        }
         muzzleTimer = std::max(0.0f, muzzleTimer - dt);
         hitmarkTimer = std::max(0.0f, hitmarkTimer - dt);
         killmarkTimer = std::max(0.0f, killmarkTimer - dt);
@@ -2694,6 +3357,8 @@ void main()
             float movedLen = Length(moved);
             if (movedLen > 1e-5f) e.walkPhase += (movedLen / std::max(dt, 1e-4f)) * dt * 1.7f;
             e.renderYaw = AngleDamp(e.renderYaw, e.body.yaw, 11.0f, dt);
+            e.leanVal += (static_cast<float>(e.netLean) / 100.0f - e.leanVal) *
+                         (1.0f - std::exp(-8.0f * dt));
             // Other players'/bots' footsteps: deliberately quiet and short-range
             // so the soundscape stays undisturbed (own steps are much clearer).
             if (state == AppState::InGame && !paused && e.alive && (isHost || e.posKnown)) {
@@ -2718,6 +3383,11 @@ void main()
             }
         }
 
+        for (Vehicle &v : vehicles) {
+            v.renderPos = LerpVec(v.renderPos, v.pos, 1.0f - std::exp(-6.0f * dt));
+            v.renderYaw = AngleDamp(v.renderYaw, v.yaw, 8.0f, dt);
+        }
+
         // ---- Menu updates ----
         if (state == AppState::Menu) {
             menuTimer -= dt;
@@ -2737,6 +3407,7 @@ void main()
         cam.fovy = 75.0f;
         Vec3 camPos;
         Vec3 camFwd;
+        float camRoll = 0.0f; // peek/bob roll applied to the camera basis below
         if (state == AppState::Menu || state == AppState::Connecting) {
             float menuR = map.halfSize > 64.0f ? 170.0f : 40.0f;
             float menuH = map.halfSize > 64.0f ? 85.0f : 21.0f;
@@ -2749,15 +3420,37 @@ void main()
             cam.fovy = 60.0f;
         } else {
             camPos = localBody.Eye();
-            camFwd = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
+            // Head bob (camera-only): stride bob while grounded, landing dip,
+            // idle breathing. Peek shifts the eye sideways for corner peeks.
+            float hSpeedC = std::sqrt(localBody.vel.x * localBody.vel.x +
+                                      localBody.vel.z * localBody.vel.z);
+            float bobF = (localBody.grounded && !localBody.swimming)
+                             ? std::min(1.0f, hSpeedC / 5.0f)
+                             : 0.0f;
+            camPos.y += std::sin(localBody.walkPhase * 2.0f) * 0.028f * bobF - landDip;
+            if (hSpeedC < 0.4f && localBody.grounded && !localBody.swimming)
+                camPos.y += std::sin(static_cast<float>(GetTime()) * 1.3f) * 0.0035f;
+            Vec3 rightNow = RightFromYaw(localBody.yaw);
+            camPos += rightNow * (leanVal * 0.42f);
+            camFwd = ForwardFromYawPitch(localBody.yaw + recoilYawOff,
+                                         localBody.pitch + recoilPitchOff);
+            camRoll = leanVal * 0.15f + std::sin(localBody.walkPhase) * 0.007f * bobF;
             cam.position = ToRay(camPos);
             cam.target = ToRay(camPos + camFwd);
-            cam.up = {0, 1, 0};
+            cam.up = ToRay(Normalize(Vec3{0, 1, 0} * std::cos(camRoll) -
+                                     rightNow * std::sin(camRoll)));
             cam.fovy = 75.0f;
         }
         Vec3 camRight = Normalize(Cross(camFwd, Vec3{0, 1, 0}));
         if (LengthSq(camRight) < 0.01f) camRight = {1, 0, 0};
         Vec3 camUp = Normalize(Cross(camRight, camFwd));
+        if (std::abs(camRoll) > 0.0001f) {
+            float cr = std::cos(camRoll), sr = std::sin(camRoll);
+            Vec3 r2 = camRight * cr + camUp * sr;
+            Vec3 u2 = camUp * cr - camRight * sr;
+            camRight = r2;
+            camUp = u2;
+        }
         if (shakeAmp > 0.001f) {
             float sox = (static_cast<float>(rand()) / RAND_MAX - 0.5f) * shakeAmp;
             float soy = (static_cast<float>(rand()) / RAND_MAX - 0.5f) * shakeAmp;
@@ -2781,14 +3474,15 @@ void main()
         // single island slab whose top is the ground (top y = 0.01): stacked
         // near-coplanar ground layers were the source of ground flicker.
         if (largeMap) {
+            // Ocean only: land comes from Terrain plateau boxes. Water top
+            // sits exactly at the physics swim surface (kWaterLevel).
+            const float waterSize = 2 * H + 4000.0f;
             if (useReal) {
-                DrawTexturedBox(gfx.groundModel, {0, -0.55f, 0}, {6000.0f, 0.12f, 6000.0f},
-                                Color{42, 92, 134, 255});
-                DrawTexturedBox(gfx.groundModel, {0, -0.30f, 0}, {2 * H + 1.0f, 0.62f, 2 * H + 1.0f},
-                                Color{104, 110, 84, 255});
+                DrawTexturedBox(gfx.groundModel, {0, kWaterLevel - 0.06f, 0},
+                                {waterSize, 0.12f, waterSize}, Color{42, 92, 134, 255});
             } else {
-                DrawCube({0, -0.55f, 0}, 6000.0f, 0.12f, 6000.0f, Color{38, 84, 120, 255});
-                DrawCube({0, -0.30f, 0}, 2 * H + 1.0f, 0.62f, 2 * H + 1.0f, Color{96, 104, 82, 255});
+                DrawCube({0, kWaterLevel - 0.06f, 0}, waterSize, 0.12f, waterSize,
+                         Color{38, 84, 120, 255});
             }
         } else if (useReal) {
             DrawTexturedBox(gfx.groundModel, {0, -0.07f, 0}, {500.0f, 0.12f, 500.0f}, Color{92, 104, 78, 255});
@@ -2824,9 +3518,10 @@ void main()
             }
             Color col{box.r, box.g, box.b, 255};
             if (useReal) {
-                const Model &texModel = box.kind == BoxKind::Crate ? gfx.crateModel
-                                      : box.kind == BoxKind::Wall  ? gfx.wallModel
-                                                                   : gfx.concreteModel;
+                const Model &texModel = box.kind == BoxKind::Crate   ? gfx.crateModel
+                                      : box.kind == BoxKind::Wall    ? gfx.wallModel
+                                      : box.kind == BoxKind::Terrain ? gfx.groundModel
+                                                                     : gfx.concreteModel;
                 DrawTexturedBox(texModel, c, s, col);
                 Color wire{static_cast<uint8_t>(box.r * 0.45f), static_cast<uint8_t>(box.g * 0.45f),
                            static_cast<uint8_t>(box.b * 0.45f), 110};
@@ -2866,11 +3561,41 @@ void main()
             }
         }
 
+        // Vehicles: low-poly cars (body, cabin, wheels, lights).
+        for (const Vehicle &v : vehicles) {
+            if (!forShadow && Length(v.renderPos - camPos) > 240.0f && state != AppState::Menu) continue;
+            Vec3 fwd = VehicleForward(v.renderYaw);
+            Vec3 right = VehicleRight(v.renderYaw);
+            uint8_t cr, cg, cb;
+            VehicleColor(v.colorIdx, cr, cg, cb);
+            Color paint{cr, cg, cb, 255};
+            DrawBoxOriented(v.renderPos + Vec3{0, 0.62f, 0}, v.renderYaw, 0.0f,
+                            {1.9f, 0.62f, 4.3f}, paint);
+            DrawBoxOriented(v.renderPos - fwd * 0.25f + Vec3{0, 1.12f, 0}, v.renderYaw, 0.0f,
+                            {1.7f, 0.55f, 2.1f}, Color{32, 40, 52, 255});
+            DrawBoxOriented(v.renderPos + fwd * 2.16f + Vec3{0, 0.62f, 0}, v.renderYaw, 0.0f,
+                            {1.7f, 0.22f, 0.06f}, Color{255, 240, 180, 255});
+            Color tire{24, 24, 28, 255};
+            const float wF = 1.45f, wR = 1.45f, wT = 0.95f;
+            Vec3 wpos[4] = {v.renderPos + fwd * wF + right * wT + Vec3{0, 0.34f, 0},
+                            v.renderPos + fwd * wF - right * wT + Vec3{0, 0.34f, 0},
+                            v.renderPos - fwd * wR + right * wT + Vec3{0, 0.34f, 0},
+                            v.renderPos - fwd * wR - right * wT + Vec3{0, 0.34f, 0}};
+            DrawBoxOriented(wpos[0], v.renderYaw + v.steerVis * 0.45f, 0.0f, {0.38f, 0.68f, 0.68f}, tire);
+            DrawBoxOriented(wpos[1], v.renderYaw + v.steerVis * 0.45f, 0.0f, {0.38f, 0.68f, 0.68f}, tire);
+            DrawBoxOriented(wpos[2], v.renderYaw, 0.0f, {0.38f, 0.68f, 0.68f}, tire);
+            DrawBoxOriented(wpos[3], v.renderYaw, 0.0f, {0.38f, 0.68f, 0.68f}, tire);
+        }
+
         // Remote players (never the local first-person body).
         if (state != AppState::Menu) {
             for (auto &kv : ents) {
                 PlayerEnt &e = kv.second;
                 if (e.id == localId || !e.alive) continue;
+                bool inVehicle = false;
+                for (const Vehicle &v : vehicles)
+                    if (v.driverId == e.id) { inVehicle = true; break; }
+                if (inVehicle) continue; // seated inside the car
                 Vec3 feet = e.renderPos;
                 const float entCull = forShadow ? 190.0f : 240.0f;
                 if (Length(feet - camPos) > entCull) continue;
@@ -2896,10 +3621,11 @@ void main()
                 Vec3 legR = feet + Vec3{0, 0.38f, 0} - right * 0.16f - fwd * swing;
                 DrawBoxOriented(legL, yaw, 0.0f, {0.22f, 0.76f, 0.24f}, pants);
                 DrawBoxOriented(legR, yaw, 0.0f, {0.22f, 0.76f, 0.24f}, pants);
-                Vec3 torsoC = feet + Vec3{0, 1.12f, 0};
+                Vec3 leanOff = right * (e.leanVal * 0.18f);
+                Vec3 torsoC = feet + Vec3{0, 1.12f, 0} + leanOff;
                 float torsoH = e.body.crouch ? 0.62f : 0.78f;
                 DrawBoxOriented(torsoC, yaw, 0.0f, {0.64f, torsoH, 0.36f}, torsoCol);
-                Vec3 headC = feet + Vec3{0, e.body.crouch ? 1.28f : 1.62f, 0};
+                Vec3 headC = feet + Vec3{0, e.body.crouch ? 1.28f : 1.62f, 0} + leanOff * 1.4f;
                 DrawBoxOriented(headC, yaw, 0.0f, {0.34f, 0.34f, 0.34f}, Color{232, 190, 150, 255});
                 if (realDetail) {
                     // Tactical details: vest + backpack + helmet + boots.
@@ -3031,6 +3757,40 @@ void main()
             Vec3 sunPos = camPos - lightDirV * 360.0f;
             DrawSphere(ToRay(sunPos), 26.0f, Color{255, 240, 200, 70});
             DrawSphere(ToRay(sunPos), 13.0f, Color{255, 246, 214, 255});
+            // Light shafts: additive god-ray quads streaming along the sun
+            // direction around the camera (brighter when facing the sun).
+            if (settings.lightShafts && state == AppState::InGame) {
+                float faceSun = std::max(0.0f, Dot(camFwd, Normalize(lightDirV * -1.0f)));
+                float bright = 0.25f + 0.75f * std::pow(faceSun, 1.5f);
+                Vec3 shaftSide = Cross(lightDirV, camFwd);
+                if (LengthSq(shaftSide) < 0.01f) shaftSide = camRight;
+                shaftSide = Normalize(shaftSide);
+                rlDisableDepthMask();
+                BeginBlendMode(BLEND_ADDITIVE);
+                rlBegin(RL_QUADS);
+                for (int i = 0; i < 26; i++) {
+                    uint32_t h = static_cast<uint32_t>(i + 1) * 2654435761u;
+                    float a = static_cast<float>(h % 628) / 100.0f;
+                    float rad = 14.0f + static_cast<float>((h >> 8) % 70);
+                    Vec3 c = camPos + camRight * (std::cos(a) * rad) +
+                             Vec3{0, 1, 0} * (24.0f + static_cast<float>((h >> 16) % 30)) +
+                             camFwd * (std::sin(a) * rad);
+                    float halfW = 1.2f + static_cast<float>((h >> 4) % 25) / 10.0f;
+                    uint8_t alpha = static_cast<uint8_t>(26.0f * bright);
+                    rlColor4ub(255, 226, 170, alpha);
+                    Vec3 t0 = c - lightDirV * 55.0f - shaftSide * halfW;
+                    Vec3 t1 = c - lightDirV * 55.0f + shaftSide * halfW;
+                    Vec3 b0 = c + lightDirV * 95.0f - shaftSide * halfW * 1.7f;
+                    Vec3 b1 = c + lightDirV * 95.0f + shaftSide * halfW * 1.7f;
+                    rlVertex3f(t0.x, t0.y, t0.z);
+                    rlVertex3f(t1.x, t1.y, t1.z);
+                    rlVertex3f(b1.x, b1.y, b1.z);
+                    rlVertex3f(b0.x, b0.y, b0.z);
+                }
+                rlEnd();
+                EndBlendMode();
+                rlEnableDepthMask();
+            }
             for (int i = 0; i < 8; i++) {
                 float ang = 2.39996f * static_cast<float>(i);
                 float rad = 170.0f + 35.0f * static_cast<float>(i % 3);
@@ -3096,9 +3856,10 @@ void main()
             float rt = CurDef().reloadTime;
             float reloadDip = (reloadTimer > 0.0f && rt > 0.0f)
                                   ? std::sin((1.0f - reloadTimer / rt) * 3.14159f) * 0.16f : 0.0f;
-            Vec3 gunBase = camPos + camRight * (0.24f + bobX) +
-                           camUp * (-0.21f + bobY - reloadDip) + camFwd * (0.48f - recoil * 0.07f);
-            float pitch = localBody.pitch + recoil * 0.03f;
+            Vec3 gunBase = camPos + camRight * (0.24f + bobX - leanVal * 0.05f) +
+                           camUp * (-0.21f + bobY - reloadDip) +
+                           camFwd * (0.48f - recoil * 0.07f - gunKick * 0.045f);
+            float pitch = localBody.pitch + recoil * 0.03f + recoilPitchOff * 0.7f + gunKick * 0.012f;
             Color gunCol{42, 44, 50, 255};
             Color accent{96, 100, 110, 255};
             if (localWeapon == WeaponId::Katana) {
@@ -3242,10 +4003,65 @@ void main()
             float cx = sw * 0.5f, cy = sh * 0.5f;
 
             if (!paused && localAlive) {
+                // On-screen touch controls (drawn when touch input is active).
+                if (touchMode && state == AppState::InGame && !paused) {
+                    auto drawBtn = [&](float bx, float by, float r, const char *label, bool active) {
+                        DrawCircle(static_cast<int>(bx), static_cast<int>(by), r,
+                                   active ? Color{90, 150, 220, 120} : Color{30, 40, 58, 110});
+                        DrawCircleLines(static_cast<int>(bx), static_cast<int>(by), r,
+                                        Color{220, 232, 250, 200});
+                        float tw = static_cast<float>(MeasureText(label, 16));
+                        DrawText(label, static_cast<int>(bx - tw * 0.5f),
+                                 static_cast<int>(by - 8), 16, Color{240, 246, 255, 255});
+                    };
+                    drawBtn(sw - 92, sh - 150, 46, "FIRE", touch.fire);
+                    drawBtn(sw - 202, sh - 104, 38, "JUMP", touch.jump);
+                    drawBtn(sw - 92, sh - 268, 32, "CRCH", touchCrouch);
+                    drawBtn(sw - 202, sh - 234, 30, "RLD", false);
+                    drawBtn(sw - 92, sh - 386, 34, "DRIVE", false);
+                    drawBtn(sw - 44, 44, 24, "||", paused);
+                    if (touch.moveId >= 0) {
+                        DrawCircle(static_cast<int>(touch.moveOrigin.x),
+                                   static_cast<int>(touch.moveOrigin.y), 52,
+                                   Color{30, 40, 58, 80});
+                        DrawCircle(static_cast<int>(touch.moveOrigin.x + touch.moveVec.x * 62.0f),
+                                   static_cast<int>(touch.moveOrigin.y + touch.moveVec.y * 62.0f), 24,
+                                   Color{200, 220, 250, 160});
+                    }
+                }
+
+                // Underwater tint when the camera is below the surface.
+                if (state == AppState::InGame && camPos.y < kWaterLevel) {
+                    DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh),
+                                  Color{14, 64, 104, 105});
+                }
+
+                // Vehicle prompt / speedometer.
+                if (drivingVehicle >= 0 && drivingVehicle < static_cast<int>(vehicles.size())) {
+                    const Vehicle &v = vehicles[static_cast<size_t>(drivingVehicle)];
+                    char spdb[48];
+                    std::snprintf(spdb, sizeof(spdb), "%d km/h", static_cast<int>(std::abs(v.speed) * 3.6f));
+                    float tw = static_cast<float>(MeasureText(spdb, 30));
+                    DrawText(spdb, static_cast<int>(cx - tw * 0.5f), static_cast<int>(sh - 130.0f), 30,
+                             Color{255, 210, 130, 255});
+                    DrawText("[F] Exit vehicle", static_cast<int>(cx - 70), static_cast<int>(sh - 100.0f), 18,
+                             Color{230, 238, 250, 220});
+                } else {
+                    for (const Vehicle &v : vehicles) {
+                        if (v.driverId == 0 && Length(v.pos - localBody.pos) < 4.0f) {
+                            const char *prompt = touchMode ? "[>] Drive" : "[F] Drive";
+                            float tw = static_cast<float>(MeasureText(prompt, 24));
+                            DrawText(prompt, static_cast<int>(cx - tw * 0.5f),
+                                     static_cast<int>(sh - 110.0f), 24, Color{255, 220, 160, 255});
+                            break;
+                        }
+                    }
+                }
+
                 // Crosshair.
                 float spd = std::sqrt(localBody.vel.x * localBody.vel.x +
                                       localBody.vel.z * localBody.vel.z);
-                float gap = 7.0f + spd * 1.6f + recoil * 7.0f;
+                float gap = 7.0f + spd * 1.6f + recoil * 7.0f + bloom * 260.0f;
                 float lenC = 9.0f;
                 Color cc{240, 246, 255, 235};
                 if (localWeapon != WeaponId::Katana) {

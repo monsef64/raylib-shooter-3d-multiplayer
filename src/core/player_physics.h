@@ -18,6 +18,7 @@ inline constexpr float kGravity = 22.0f;
 inline constexpr float kJumpVelocity = 8.2f;
 inline constexpr float kStepHeight = 0.55f;      // auto-step up to this (stairs)
 inline constexpr float kAirAccel = 10.0f;        // Half-Life sv_accelerate-style air accel
+inline constexpr float kWaterLevel = -0.35f;     // swim surface (ocean maps: seaFloorY < this)
 
 struct PlayerBody {
     Vec3 pos;                 // feet centre
@@ -26,6 +27,7 @@ struct PlayerBody {
     float pitch = 0.0f;
     bool grounded = false;
     bool crouch = false;
+    bool swimming = false; // set by StepBody while treading/swimming in ocean maps
     bool noclip = false; // console cheat: fly through the world, no collision
     float walkPhase = 0.0f;   // for leg swing animation (render layer)
 
@@ -52,7 +54,16 @@ struct MoveInput {
 void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap &map);
 
 // True if a player AABB at `feet` (with `height`) intersects no map box
-// and does not go below the ground plane.
+// and does not go below the map's floor plane (seaFloorY).
 bool BodyCollides(const GameMap &map, const Vec3 &feet, float height);
+
+// Highest box top at or below refY + kStepHeight overlapping the XZ square
+// [x-half, x+half] x [z-half, z+half]; falls back to the map floor plane
+// (seaFloorY) when no box qualifies. Used for grounding, swimming support,
+// vehicle ride height and safe spawn placement.
+float GroundTopAt(const GameMap &map, float x, float z, float half, float refY);
+
+// Highest box top among all boxes overlapping `aabb` (or -infinity if none).
+float MaxTopOverlapping(const GameMap &map, const Aabb &aabb);
 
 } // namespace rc

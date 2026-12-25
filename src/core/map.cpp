@@ -42,36 +42,70 @@ void BuildBoxGrid(GameMap &m) {
 
 } // namespace
 
-GameMap BuildErangelMap() {
+GameMap BuildCityMap() {
     GameMap m;
-    m.name = MapNameOf(MapId::Erangel);
-    m.halfSize = 512.0f;
-    const float H = m.halfSize; // 512 -> 1024 m island, Erangel-style
+    m.name = MapNameOf(MapId::City);
+    m.halfSize = 2048.0f;   // 4096 x 4096 m ocean world
+    m.seaFloorY = -4.0f;    // ocean floor (land is provided by plateau boxes)
+    const float H = m.halfSize;
     std::mt19937 rng(20241224u);
     auto rr = [&](float lo, float hi) {
         std::uniform_real_distribution<float> d(lo, hi);
         return d(rng);
     };
 
-    // ---- Spawn points (16, spread over the island) -------------------------
+    // ---- Islands: central landmass + 8 satellites over the ocean ----------
+    // Plateau boxes (top y=0) ARE the walkable land on this ocean map;
+    // between islands is open water (swimming) crossed by bridges.
+    struct Island { float cx, cz, w, d; };
+    const Island islands[] = {
+        {0, 0, 1024, 1024},          // central island (original layout below)
+        {0, -1350, 720, 520},        // N
+        {0, 1350, 720, 520},         // S
+        {1350, 0, 520, 720},         // E
+        {-1350, 0, 520, 720},        // W
+        {1350, -1350, 620, 620},     // NE
+        {-1350, -1350, 620, 620},    // NW
+        {1350, 1350, 620, 620},      // SE
+        {-1350, 1350, 620, 620},     // SW
+    };
+    auto onLand = [&](float x, float z, float inset) {
+        for (const Island &is : islands)
+            if (std::abs(x - is.cx) < is.w * 0.5f - inset && std::abs(z - is.cz) < is.d * 0.5f - inset)
+                return true;
+        return false;
+    };
+    for (const Island &is : islands) {
+        uint8_t shade = static_cast<uint8_t>(98 + (rng() % 14));
+        AddBox(m, is.cx, is.cz, is.w, -2.0f, 2.0f, is.d, BoxKind::Terrain, shade,
+               static_cast<uint8_t>(shade + 12), static_cast<uint8_t>(shade - 16));
+    }
+
+    // ---- Spawn points (16 central + 4 per satellite island) ----------------
     m.spawns = {{-450, 0, 350}, {450, 0, -350}, {-450, 0, -350}, {450, 0, 350},
                 {0, 0, -470}, {0, 0, 470}, {-470, 0, 0}, {470, 0, 0},
                 {-120, 0, -430}, {180, 0, 430}, {-420, 0, 120}, {420, 0, -120},
                 {-60, 0, 300}, {90, 0, -300}, {300, 0, 300}, {-300, 0, -300}};
+    for (size_t ii = 1; ii < sizeof(islands) / sizeof(islands[0]); ii++) {
+        const Island &is = islands[ii];
+        float ix = is.w * 0.5f - 48, iz = is.d * 0.5f - 48;
+        m.spawns.push_back({is.cx - ix, 0, is.cz - iz});
+        m.spawns.push_back({is.cx + ix, 0, is.cz - iz});
+        m.spawns.push_back({is.cx - ix, 0, is.cz + iz});
+        m.spawns.push_back({is.cx + ix, 0, is.cz + iz});
+    }
 
-    // ---- Island boundary: rocky seawall colliders + sandy beach decor ------
+    // ---- World boundary seawalls + central-island beach decor --------------
     const uint8_t WR = 100, WG = 105, WB = 112;
-    AddBox(m, 0, -H, 2 * H + 2, 0, 3, 2, BoxKind::Wall, WR, WG, WB);
-    AddBox(m, 0, H, 2 * H + 2, 0, 3, 2, BoxKind::Wall, WR, WG, WB);
-    AddBox(m, -H, 0, 2, 0, 3, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
-    AddBox(m, H, 0, 2, 0, 3, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
-    // Ground-decal heights are tiered (beach 0.26 > roadsH 0.20 > roadsV 0.15
-    // > fields 0.08 > island slab 0.01) with buried bottoms: near-coplanar
-    // tiers 1-2 cm apart z-fought and flashed at glancing angles.
-    AddDecorAt(m, 0, -(H - 8), 2 * H - 4, -0.02f, 0.28f, 14, 192, 177, 132);
-    AddDecorAt(m, 0, H - 8, 2 * H - 4, -0.02f, 0.28f, 14, 192, 177, 132);
-    AddDecorAt(m, -(H - 8), 0, 14, -0.02f, 0.28f, 2 * H - 4, 192, 177, 132);
-    AddDecorAt(m, H - 8, 0, 14, -0.02f, 0.28f, 2 * H - 4, 192, 177, 132);
+    AddBox(m, 0, -H, 2 * H + 2, -4, 7, 2, BoxKind::Wall, WR, WG, WB); // seabed to top 3
+    AddBox(m, 0, H, 2 * H + 2, -4, 7, 2, BoxKind::Wall, WR, WG, WB);
+    AddBox(m, -H, 0, 2, -4, 7, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
+    AddBox(m, H, 0, 2, -4, 7, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
+    // Beach tier (top 0.26, buried) on the central island rim only.
+    AddDecorAt(m, 0, -504, 1020, -0.02f, 0.28f, 14, 192, 177, 132);
+    AddDecorAt(m, 0, 504, 1020, -0.02f, 0.28f, 14, 192, 177, 132);
+    AddDecorAt(m, -504, 0, 14, -0.02f, 0.28f, 1020, 192, 177, 132);
+    AddDecorAt(m, 504, 0, 14, -0.02f, 0.28f, 1020, 192, 177, 132);
 
     // ---- Central town-square platform (kept from the classic BLOCKYARD) ----
     AddBox(m, 0, 0, 10, 0, 1.5f, 10, BoxKind::Platform, 138, 142, 148);
@@ -147,9 +181,18 @@ GameMap BuildErangelMap() {
 
     // Scatter rejection shared by towns/trees/rocks (keeps spawns & square clear).
     struct Zone { float x, z, r; };
-    const std::vector<Zone> townZones = {{0, -120, 112}, {190, -260, 98}, {-260, -180, 92},
-                                         {60, 330, 98}, {-300, 240, 78}, {270, 90, 72}};
-    const std::vector<Zone> hillZones = {{-360, -360, 60}, {380, -60, 55}, {140, -430, 48}};
+    const std::vector<Zone> townZones = {
+        {0, -120, 112}, {190, -260, 98}, {-260, -180, 92}, {60, 330, 98},
+        {-300, 240, 78}, {270, 90, 72},
+        {0, -1350, 115}, {0, 1350, 115}, {1350, 0, 115}, {-1350, 0, 115},
+        {1350, -1350, 105}, {-1350, -1350, 105}, {1350, 1350, 100}, {-1350, 1350, 100}};
+    struct HillSpot { float x, z, base; };
+    const std::vector<HillSpot> hillSpots = {
+        {-360, -360, 92}, {380, -60, 80}, {140, -430, 70},
+        {-230, -1520, 120}, {230, 1520, 115}, {1550, 230, 125}, {-1550, -230, 120},
+        {1580, -1180, 135}, {-1580, -1180, 130}, {1180, 1580, 125}, {-1180, 1580, 120}};
+    std::vector<Zone> hillZones;
+    for (const HillSpot &hs : hillSpots) hillZones.push_back({hs.x, hs.z, hs.base * 0.62f});
     auto nearSpawn = [&](float x, float z, float rad) {
         for (const Vec3 &sp : m.spawns)
             if (std::hypot(x - sp.x, z - sp.z) < rad) return true;
@@ -157,6 +200,7 @@ GameMap BuildErangelMap() {
     };
     auto spotClear = [&](float x, float z, float spawnRad, float roadHalf) {
         if (std::abs(x) > H - 16 || std::abs(z) > H - 16) return false;
+        if (!onLand(x, z, 14)) return false; // scatter stays on landmass plateaus
         if (std::hypot(x, z) < 48) return false; // town square
         if (nearSpawn(x, z, spawnRad)) return false;
         if (std::abs(x) < roadHalf || std::abs(z) < roadHalf) return false; // main roads
@@ -197,6 +241,15 @@ GameMap BuildErangelMap() {
     addTown(-260, -180, 6, 70);    // Georgopol-style west town
     addTown(60, 330, 8, 75);       // Military-style south town
     addTown(-300, 240, 3, 45);     // prison village (inside walls below)
+    // Satellite-island towns (one per island, centres are plateau centres)
+    addTown(0, -1350, 10, 85);
+    addTown(0, 1350, 9, 85);
+    addTown(1350, 0, 9, 85);
+    addTown(-1350, 0, 9, 85);
+    addTown(1350, -1350, 8, 80);
+    addTown(-1350, -1350, 8, 80);
+    addTown(1350, 1350, 7, 75);
+    addTown(-1350, 1350, 7, 75);
 
     // Georgopol container yard: stacked rusty boxes in rows.
     {
@@ -254,14 +307,12 @@ GameMap BuildErangelMap() {
                    static_cast<uint8_t>(shade + 12), shade);
         }
     };
-    addHill(-360, -360, 92);
-    addHill(380, -60, 80);
-    addHill(140, -430, 70);
+    for (const HillSpot &hs : hillSpots) addHill(hs.x, hs.z, hs.base);
 
     // ---- Forest, rocks, hay bales (seeded scatter, kept off roads/spawns) --
     {
         int trees = 0;
-        for (int tries = 0; tries < 6000 && trees < 150; tries++) {
+        for (int tries = 0; tries < 20000 && trees < 550; tries++) {
             float px = rr(-(H - 24), H - 24), pz = rr(-(H - 24), H - 24);
             if (!spotClear(px, pz, 20, 10)) continue;
             AddBox(m, px, pz, 0.5f, 0, 3, 0.5f, BoxKind::Tree, 104, 80, 56);
@@ -270,7 +321,7 @@ GameMap BuildErangelMap() {
             trees++;
         }
         int rocks = 0;
-        for (int tries = 0; tries < 3000 && rocks < 60; tries++) {
+        for (int tries = 0; tries < 9000 && rocks < 220; tries++) {
             float px = rr(-(H - 24), H - 24), pz = rr(-(H - 24), H - 24);
             if (!spotClear(px, pz, 16, 10)) continue;
             float sz = 1.2f + static_cast<float>(rng() % 28) / 10.0f;
@@ -295,8 +346,15 @@ GameMap BuildErangelMap() {
     auto roadH = [&](float z, float x0, float x1) {
         AddDecorAt(m, (x0 + x1) * 0.5f, z, x1 - x0, -0.04f, 0.24f, 10, 72, 74, 80); // top 0.20
     };
-    roadV(0, -H, H);
-    roadH(0, -H, -6); roadH(0, 6, H); // abut the vertical road (no coplanar overlap)
+    roadV(0, -512, 512);
+    roadH(0, -512, -6); roadH(0, 6, 512); // abut the vertical road (no coplanar overlap)
+    // Satellite-island cross roads through each town centre.
+    for (size_t ii = 1; ii < sizeof(islands) / sizeof(islands[0]); ii++) {
+        const Island &is = islands[ii];
+        roadV(is.cx, is.cz - is.d * 0.5f + 26, is.cz + is.d * 0.5f - 26);
+        roadH(is.cz, is.cx - is.w * 0.5f + 26, is.cx - 6);
+        roadH(is.cz, is.cx + 6, is.cx + is.w * 0.5f - 26);
+    }
     roadH(-180, -500, 0); roadV(-260, -500, -180);      // to Georgopol
     roadH(-260, 0, 500); roadV(190, -500, -260);        // to Yasnaya
     roadV(60, 200, 500); roadH(330, -100, 400);         // to Military
@@ -311,6 +369,52 @@ GameMap BuildErangelMap() {
     field(-380, -60, 100, 60, 104, 140, 78);
     field(85, 180, 90, 50, 162, 152, 90);
     field(-90, -330, 100, 55, 100, 136, 74);
+    // Satellite-island fields (clear of the town zones).
+    field(180, -1500, 110, 60, 164, 154, 88);
+    field(-190, 1500, 110, 60, 100, 138, 76);
+    field(1500, -170, 60, 110, 158, 148, 86);
+    field(-1500, 170, 60, 110, 104, 142, 80);
+    field(1500, -1520, 100, 60, 160, 150, 90);
+    field(-1500, 1520, 100, 60, 102, 140, 78);
+
+    // ---- Bridges over the ocean channels ----------------------------------
+    // Deck top y=0.25 with side rails and support pillars down to the seabed.
+    // Road slabs on the decks sit at the 0.42 tier (above deck, below rails top).
+    auto addBridge = [&](float x0, float z0, float x1, float z1) {
+        const bool alongX = (z0 == z1);
+        const float len = alongX ? std::abs(x1 - x0) : std::abs(z1 - z0);
+        const float cx = (x0 + x1) * 0.5f, cz = (z0 + z1) * 0.5f;
+        AddBox(m, cx, cz, alongX ? len : 10.0f, -1.2f, 1.45f, alongX ? 10.0f : len,
+               BoxKind::Concrete, 128, 130, 134);
+        if (alongX) {
+            AddBox(m, cx, cz - 4.8f, len, 0.25f, 1.0f, 0.4f, BoxKind::Concrete, 118, 120, 124);
+            AddBox(m, cx, cz + 4.8f, len, 0.25f, 1.0f, 0.4f, BoxKind::Concrete, 118, 120, 124);
+        } else {
+            AddBox(m, cx - 4.8f, cz, 0.4f, 0.25f, 1.0f, len, BoxKind::Concrete, 118, 120, 124);
+            AddBox(m, cx + 4.8f, cz, 0.4f, 0.25f, 1.0f, len, BoxKind::Concrete, 118, 120, 124);
+        }
+        const int np = std::max(1, static_cast<int>(len / 55.0f));
+        for (int i = 1; i <= np; i++) {
+            float t = static_cast<float>(i) / static_cast<float>(np + 1);
+            AddBox(m, x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, 3.0f, -4.0f, 4.25f, 3.0f,
+                   BoxKind::Concrete, 104, 106, 110);
+        }
+        AddDecorAt(m, cx, cz, alongX ? len : 9.0f, 0.12f, 0.3f, alongX ? 9.0f : len, 72, 74, 80);
+    };
+    // Radial bridges: central island <-> axis satellites.
+    addBridge(0, -514, 0, -1096);
+    addBridge(0, 514, 0, 1096);
+    addBridge(514, 0, 1096, 0);
+    addBridge(-514, 0, -1096, 0);
+    // Ring bridges between neighbouring satellites.
+    addBridge(360, -1350, 1042, -1350);
+    addBridge(-360, -1350, -1042, -1350);
+    addBridge(360, 1350, 1042, 1350);
+    addBridge(-360, 1350, -1042, 1350);
+    addBridge(1350, -1042, 1350, -362);
+    addBridge(1350, 362, 1350, 1042);
+    addBridge(-1350, -1042, -1350, -362);
+    addBridge(-1350, 362, -1350, 1042);
 
     // A few classic crate stacks / barriers for mid-field cover near the square.
     auto crateStack = [&](float x, float z) {
@@ -322,6 +426,52 @@ GameMap BuildErangelMap() {
     AddBox(m, 24, -10, 0.8f, 0, 1.15f, 6, BoxKind::Barrier, 100, 122, 142);
     AddBox(m, -16, -18, 2, 0, 3, 2, BoxKind::Concrete, 150, 152, 156);
     AddBox(m, 18, 20, 2, 0, 3, 2, BoxKind::Concrete, 150, 152, 156);
+
+    // ---- Parked vehicles (town centres, square corners, bridge ends) -------
+    {
+        auto topAt = [&](float x, float z) {
+            float best = m.seaFloorY;
+            for (const MapBox &bx : m.boxes) {
+                if (x < bx.bounds.min.x - 1.6f || x > bx.bounds.max.x + 1.6f ||
+                    z < bx.bounds.min.z - 1.6f || z > bx.bounds.max.z + 1.6f)
+                    continue;
+                float top = bx.bounds.max.y;
+                if (top <= 1.2f && top > best) best = top;
+            }
+            return best;
+        };
+        auto blockedAt = [&](float x, float z, float y) {
+            for (const MapBox &bx : m.boxes) {
+                if (bx.bounds.max.y <= y + 0.45f || bx.bounds.min.y >= y + 1.7f) continue;
+                if (x > bx.bounds.min.x - 1.7f && x < bx.bounds.max.x + 1.7f &&
+                    z > bx.bounds.min.z - 1.7f && z < bx.bounds.max.z + 1.7f)
+                    return true;
+            }
+            return false;
+        };
+        std::vector<std::pair<float, float>> spots = {
+            {18, 18}, {-18, 18}, {18, -18}, {-18, -18}, {0, 44}, {0, -44},
+            {0, -120}, {190, -260}, {-260, -180}, {60, 330}, {-300, 240}, {270, 90},
+            {0, -1350}, {0, 1350}, {1350, 0}, {-1350, 0},
+            {1350, -1350}, {-1350, -1350}, {1350, 1350}, {-1350, 1350},
+            {0, -560}, {0, 560}, {560, 0}, {-560, 0},
+            {0, -1050}, {0, 1050}, {1050, 0}, {-1050, 0}};
+        for (auto &sp : spots) {
+            for (int t = 0; t < 6; t++) {
+                float px = sp.first + (t == 0 ? 0.0f : rr(-9.0f, 9.0f));
+                float pz = sp.second + (t == 0 ? 0.0f : rr(-9.0f, 9.0f));
+                float py = topAt(px, pz);
+                if (py <= m.seaFloorY + 0.5f) continue;
+                if (blockedAt(px, pz, py)) continue;
+                VehicleSpawn vs;
+                vs.pos = {px, py, pz};
+                vs.yaw = rr(0.0f, 6.2831853f);
+                vs.colorIdx = static_cast<uint8_t>(rng() % 6);
+                m.vehicles.push_back(vs);
+                break;
+            }
+        }
+    }
 
     BuildBoxGrid(m);
     return m;
@@ -389,6 +539,10 @@ GameMap BuildArenaMap() {
     AddBox(m, 7, -18, 4, 0, 1.6f, 2, BoxKind::Concrete, PR, PG, PB);
     AddBox(m, -7, 18, 4, 0, 1.6f, 2, BoxKind::Concrete, PR, PG, PB);
 
+    // Two parked vehicles (mid-edge, clear of spawns).
+    m.vehicles.push_back({{-28, 0, -10}, 0.4f, 1});
+    m.vehicles.push_back({{28, 0, 10}, -2.4f, 3});
+
     // ---- Spawn points (8, well inside the walls) ----------------------------
     m.spawns = {{0, 0, -27}, {0, 0, 27}, {-27, 0, 0}, {27, 0, 0},
                 {-24, 0, -24}, {24, 0, -24}, {-24, 0, 24}, {24, 0, 24}};
@@ -412,19 +566,60 @@ RayHit RaycastMap(const GameMap &map, const Vec3 &origin, const Vec3 &dir, float
     RayHit best;
     best.t = maxDist;
 
-    int idx = 0;
-    for (const MapBox &box : map.boxes) {
-        float t = RayAabbT(origin, dir, box.bounds, best.t);
+    auto testBox = [&](int idx) {
+        float t = RayAabbT(origin, dir, map.boxes[static_cast<size_t>(idx)].bounds, best.t);
         if (t >= 0.0f && t < best.t) {
             best.t = t;
             best.boxIndex = idx;
         }
-        idx++;
+    };
+
+    if (map.boxGrid.empty()) {
+        for (int i = 0; i < static_cast<int>(map.boxes.size()); i++) testBox(i);
+    } else {
+        // Walk the XZ grid cells the ray passes through (Amanatides-Woo DDA)
+        // and only test boxes indexed in those cells: every box the ray can
+        // hit has its footprint in a visited cell. Stops early once the next
+        // cell entry is beyond the current best hit.
+        int cx = BoxGridCellOf(origin.x), cz = BoxGridCellOf(origin.z);
+        const int stepX = dir.x > 1e-8f ? 1 : (dir.x < -1e-8f ? -1 : 0);
+        const int stepZ = dir.z > 1e-8f ? 1 : (dir.z < -1e-8f ? -1 : 0);
+        auto boundaryT = [&](float o, float d, int cell, int step) -> float {
+            if (step == 0 || std::abs(d) < 1e-12f) return 1e30f;
+            float b = (cell + (step > 0 ? 1 : 0)) * kBoxGridCell;
+            return (b - o) / d;
+        };
+        float tMaxX = boundaryT(origin.x, dir.x, cx, stepX);
+        float tMaxZ = boundaryT(origin.z, dir.z, cz, stepZ);
+        const float tDeltaX = stepX != 0 && std::abs(dir.x) > 1e-12f
+                                  ? std::abs(kBoxGridCell / dir.x) : 1e30f;
+        const float tDeltaZ = stepZ != 0 && std::abs(dir.z) > 1e-12f
+                                  ? std::abs(kBoxGridCell / dir.z) : 1e30f;
+        // A box is indexed in every cell its footprint covers, but a ray only
+        // needs testing once: dedupe via a small visited stamp is overkill --
+        // duplicate RayAabbT calls on shared-edge boxes are cheap and bounded
+        // by the cell count along the ray.
+        int guard = 0;
+        float tEnter = 0.0f;
+        while (tEnter <= best.t && tEnter <= maxDist && guard++ < 4096) {
+            auto it = map.boxGrid.find(BoxGridKey(cx, cz));
+            if (it != map.boxGrid.end())
+                for (int idx : it->second) testBox(idx);
+            if (tMaxX < tMaxZ) {
+                tEnter = tMaxX;
+                cx += stepX;
+                tMaxX += tDeltaX;
+            } else {
+                tEnter = tMaxZ;
+                cz += stepZ;
+                tMaxZ += tDeltaZ;
+            }
+        }
     }
 
-    // Ground plane y = 0.
+    // Floor plane (seaFloorY: 0 on land maps, ocean floor on CITY).
     if (dir.y < -1e-8f) {
-        float t = -origin.y / dir.y;
+        float t = (map.seaFloorY - origin.y) / dir.y;
         if (t >= 0.0f && t < best.t) {
             best.t = t;
             best.boxIndex = -1;

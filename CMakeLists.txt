@@ -35,6 +35,10 @@ if(NOT BLOCKYARD_HEADLESS_TESTS_ONLY)
 # When no SDK is found the game builds with the LAN-UDP transport instead.
 # ---------------------------------------------------------------------------
 option(USE_STEAMWORKS "Build the Steamworks backend when the SDK is present" ON)
+if(ANDROID)
+    # The Android build is offline-only (no Steamworks): host/offline bots.
+    set(USE_STEAMWORKS OFF CACHE BOOL "Build the Steamworks backend when the SDK is present" FORCE)
+endif()
 set(STEAMWORKS_SDK_PATH "" CACHE PATH "Steamworks SDK root (contains public/ or include/)")
 
 set(_steam_include "")
@@ -87,7 +91,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Game executable
 # ---------------------------------------------------------------------------
-add_executable(blockyard3d
+set(_game_sources
     src/main.cpp
     src/settings.cpp
     src/core/map.cpp
@@ -98,6 +102,12 @@ add_executable(blockyard3d
     src/net/transport_steam.cpp # empty TU unless RC_USE_STEAM is defined
     src/ui/ui.cpp
 )
+if(ANDROID)
+    # NativeActivity loads the game library by name (see android/AndroidManifest.xml).
+    add_library(blockyard3d SHARED ${_game_sources})
+else()
+    add_executable(blockyard3d ${_game_sources})
+endif()
 target_include_directories(blockyard3d PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/third_party/raygui
