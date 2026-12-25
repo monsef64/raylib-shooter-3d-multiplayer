@@ -27,19 +27,33 @@ struct FbxViewmodelTune {
 // One-shot/looping animation playback over an FbxModel's sampled stacks.
 struct FbxAnimPlayer {
     int idleAnim = -1, shootAnim = -1, reloadAnim = -1, equipAnim = -1, swingAnim = -1;
+    int adsAnim = -1, adsShootAnim = -1, holsterAnim = -1, throwAnim = -1;
+    int walkAnim = -1, runAnim = -1, jumpAnim = -1;
     int anim = -1;          // currently playing stack (-1 = bind pose)
     double time = 0.0;      // seconds inside the current stack
     bool playing = false;
     bool loop = false;
     bool poseDirty = true;  // vertices must be re-skinned on next UpdatePose
+    // Locomotion/pose request for the loop layer (used by the player's own
+    // third-person clone; in first person idle/ads base selection only).
+    bool wantsMoving = false;
+    bool wantsAirborne = false;
+    bool wantsAds = false;
+    bool wantsSprint = false;
 
     void Init(const FbxModel &model);
     void PlayIdle(const FbxModel &model);
+    void PlayLoop(const FbxModel &model, int animIndex); // looping locomotion/base
     void PlayOnce(const FbxModel &model, int animIndex);
     void TriggerShoot(const FbxModel &model, bool melee);
+    void TriggerShoot(const FbxModel &model, bool melee, bool ads);
     void TriggerReload(const FbxModel &model);
     void TriggerEquip(const FbxModel &model);
-    // Advance the clock; a finished one-shot falls back to idle (or bind pose).
+    void TriggerHolster(const FbxModel &model);
+    void TriggerThrow(const FbxModel &model);
+    void TriggerMelee(const FbxModel &model);
+    // Advance the clock; a finished one-shot falls back to the loop layer
+    // (idle/ads/walk/run/jump chosen from the wants* flags) or bind pose.
     void Update(const FbxModel &model, float dt);
     const char *StateName() const;
 };
@@ -69,6 +83,28 @@ struct FbxViewmodel {
     // Draw all parts with the given placement matrix (model space -> world).
     void Draw(const Matrix &placement) const;
 };
+
+// A third-person clone of a viewmodel: shares the loaded FbxModel (same
+// skeleton/stacks) but owns its own GPU meshes so every remote player can
+// animate independently. Used to show the held weapon on other players.
+struct FbxClone {
+    std::vector<FbxViewmodelPart> parts;
+    FbxAnimPlayer player;
+    bool ready = false;
+
+    // Upload per-clone meshes from the shared model (bind pose vertices).
+    bool Build(const FbxModel &model);
+    void Unload();
+    // Advance animation + re-skin into this clone's GPU buffers.
+    void UpdatePose(const FbxModel &model, float dt);
+    void Draw(const Matrix &placement) const;
+};
+
+// Third-person placement: the clone is held at the owner's chest, pointed
+// along their yaw/pitch (model X right / Y up / Z back maps to the owner's
+// right/up/back). `scale` folds a full-size first-person model down to a
+// carried weapon.
+Matrix FbxThirdPersonPlacement(const Vec3 &feet, float yaw, float pitch, float scale);
 
 // Load + upload an FBX viewmodel. On failure returns false, fills `error`,
 // and leaves `vm` unloaded (safe to keep calling Draw-less fallback paths).

@@ -15,6 +15,19 @@
 namespace rc {
 namespace {
 
+// Which looping stack the base layer wants right now: airborne locomotion
+// beats ground locomotion, which beats the ads/idle base pose.
+int PickLoopAnim(const FbxAnimPlayer &p) {
+    if (p.wantsAirborne && p.jumpAnim >= 0) return p.jumpAnim;
+    if (p.wantsMoving) {
+        if (p.wantsSprint && p.runAnim >= 0) return p.runAnim;
+        if (p.walkAnim >= 0) return p.walkAnim;
+        if (p.runAnim >= 0) return p.runAnim;
+    }
+    if (p.wantsAds && p.adsAnim >= 0) return p.adsAnim;
+    return p.idleAnim;
+}
+
 Color ColorFromDiffuse(const float diffuse[4]) {
     auto byte = [](float v) {
         return static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, v)) * 255.0f + 0.5f);
@@ -32,6 +45,13 @@ void FbxAnimPlayer::Init(const FbxModel &model) {
     reloadAnim = FbxFindAnimation(model, FbxAnimKind::Reload);
     equipAnim = FbxFindAnimation(model, FbxAnimKind::Equip);
     swingAnim = FbxFindAnimation(model, FbxAnimKind::Swing);
+    adsAnim = FbxFindAnimation(model, FbxAnimKind::Ads);
+    adsShootAnim = FbxFindAnimation(model, FbxAnimKind::AdsShoot);
+    holsterAnim = FbxFindAnimation(model, FbxAnimKind::Holster);
+    throwAnim = FbxFindAnimation(model, FbxAnimKind::Throw);
+    walkAnim = FbxFindAnimation(model, FbxAnimKind::Walk);
+    runAnim = FbxFindAnimation(model, FbxAnimKind::Run);
+    jumpAnim = FbxFindAnimation(model, FbxAnimKind::Jump);
     anim = -1;
     time = 0.0;
     playing = false;
@@ -40,21 +60,26 @@ void FbxAnimPlayer::Init(const FbxModel &model) {
     PlayIdle(model);
 }
 
-void FbxAnimPlayer::PlayIdle(const FbxModel &model) {
-    int idx = idleAnim;
-    if (idx < 0 && !model.animations.empty()) idx = 0; // packs often name stack 1 "Take 001"
-    if (idx >= 0) {
-        anim = idx;
-        time = model.animations[static_cast<size_t>(idx)].timeBegin;
-        playing = true;
-        loop = true;
-    } else {
+void FbxAnimPlayer::PlayLoop(const FbxModel &model, int animIndex) {
+    if (animIndex < 0 || animIndex >= static_cast<int>(model.animations.size())) {
         anim = -1;
-        time = 0.0;
         playing = false;
         loop = false;
+        poseDirty = true;
+        return;
     }
+    if (anim == animIndex && playing && loop) return; // keep the phase going
+    anim = animIndex;
+    time = model.animations[static_cast<size_t>(animIndex)].timeBegin;
+    playing = true;
+    loop = true;
     poseDirty = true;
+}
+
+void FbxAnimPlayer::PlayIdle(const FbxModel &model) {
+    int idx = PickLoopAnim(*this);
+    if (idx < 0 && !model.animations.empty()) idx = 0; // packs often name stack 1 "Take 001"
+    PlayLoop(model, idx);
 }
 
 void FbxAnimPlayer::PlayOnce(const FbxModel &model, int animIndex) {
@@ -66,9 +91,16 @@ void FbxAnimPlayer::PlayOnce(const FbxModel &model, int animIndex) {
     poseDirty = true;
 }
 
-void FbxAnimPlayer::TriggerShoot(const FbxModel &model, bool melee) {
-    int idx = melee ? (swingAnim >= 0 ? swingAnim : shootAnim) : shootAnim;
+void FbxAnimPlayer::TriggerShoot(const FbxModel &model, bool melee, bool ads) {
+    int idx = -1;
+    if (melee) idx = swingAnim >= 0 ? swingAnim : shootAnim;
+    else if (ads && adsShootAnim >= 0) idx = adsShootAnim;
+    else idx = shootAnim >= 0 ? shootAnim : adsShootAnim;
     if (idx >= 0) PlayOnce(model, idx);
+}
+
+void FbxAnimPlayer::TriggerShoot(const FbxModel &model, bool melee) {
+    TriggerShoot(model, melee, wantsAds);
 }
 
 void FbxAnimPlayer::TriggerReload(const FbxModel &model) {
@@ -80,10 +112,34 @@ void FbxAnimPlayer::TriggerEquip(const FbxModel &model) {
     else PlayIdle(model);
 }
 
+void FbxAnimPlayer::TriggerHolster(const FbxModel &model) {
+    if (holsterAnim >= 0) PlayOnce(model, holsterAnim);
+}
+
+void FbxAnimPlayer::TriggerThrow(const FbxModel &model) {
+    if (throwAnim >= 0) PlayOnce(model, throwAnim);
+}
+
+void FbxAnimPlayer::TriggerMelee(const FbxModel &model) {
+    if (swingAnim >= 0) PlayOnce(model, swingAnim);
+}
+
 void FbxAnimPlayer::Update(const FbxModel &model, float dt) {
-    if (!playing || anim < 0 || anim >= static_cast<int>(model.animations.size())) return;
+    if (!playing || anim < 0 || anim >= static_cast<int>(model.animations.size())) {
+        int li = PickLoopAnim(*this);
+        if (li >= 0) PlayLoop(model, li);
+        return;
+    }
     const FbxAnimation &a = model.animations[static_cast<size_t>(anim)];
     poseDirty = true;
+    if (loop) {
+        // Locomotion/base changes (walk<->idle, ads on/off) switch the loop.
+        int want = PickLoopAnim(*this);
+        if (want >= 0 && want != anim) {
+            PlayLoop(model, want);
+            return;
+        }
+    }
     time += dt;
     double dur = a.timeEnd - a.timeBegin;
     if (dur <= 0.0) {
@@ -105,43 +161,31 @@ void FbxAnimPlayer::Update(const FbxModel &model, float dt) {
 
 const char *FbxAnimPlayer::StateName() const {
     if (!playing || anim < 0) return "bind pose";
-    return loop ? "idle(loop)" : "oneshot";
+    return loop ? "loop" : "oneshot";
 }
 
 // --------------------------------------------------------------- viewmodel
 
-bool LoadFbxViewmodel(FbxViewmodel &vm, const std::string &path, std::string &error) {
-    UnloadFbxViewmodel(vm);
-
-    FbxModel model = LoadFbxModel(path);
-    if (!model.ok) {
-        error = model.error;
-        return false;
-    }
-
-    FbxViewmodel fresh;
-    fresh.path = path;
-    fresh.model = std::move(model);
-    const bool dynamic = fresh.model.Skinned() || !fresh.model.animations.empty();
-
-    // raylib 5.5 mesh indices are 16-bit, so a part with more than 65535
-    // vertices is split into several GPU parts (triangle-aligned chunks,
-    // each with locally remapped vertices). Skinning still runs over the
-    // whole CPU part; remap gathers the result per chunk at update time.
+// Upload GPU parts for every mesh part of `model` (16-bit-safe chunks,
+// diffuse texture per part). Used for the first-person viewmodel and for
+// per-player third-person clones. On failure empties `out`, sets `error`.
+bool BuildGpuParts(const FbxModel &model, bool dynamic, std::vector<FbxViewmodelPart> &out,
+                   std::string &error) {
+    out.clear();
     struct Chunk {
-        std::vector<uint32_t> verts;      // source vertex ids, local order
+        std::vector<uint32_t> verts;          // source vertex ids, local order
         std::vector<unsigned short> indices;
     };
-    auto unloadFresh = [&]() {
-        for (FbxViewmodelPart &done : fresh.parts) {
+    auto unloadOut = [&]() {
+        for (FbxViewmodelPart &done : out) {
             if (done.mesh.vertexCount > 0) UnloadMesh(done.mesh);
             if (done.material.maps) UnloadMaterial(done.material);
         }
-        fresh.parts.clear();
+        out.clear();
     };
 
-    for (size_t pi = 0; pi < fresh.model.parts.size(); pi++) {
-        const FbxPart &part = fresh.model.parts[pi];
+    for (size_t pi = 0; pi < model.parts.size(); pi++) {
+        const FbxPart &part = model.parts[pi];
 
         // Load the diffuse texture once per part; only the first chunk's
         // material owns it (UnloadMaterial would free it per material).
@@ -201,9 +245,9 @@ bool LoadFbxViewmodel(FbxViewmodel &vm, const std::string &path, std::string &er
                                  chunks[0].verts.size() == part.vertices.size();
         for (size_t ci = 0; ci < chunks.size(); ci++) {
             const Chunk &chunk = chunks[ci];
-            FbxViewmodelPart out;
-            out.partIndex = static_cast<int>(pi);
-            if (!singleChunk) out.remap = chunk.verts;
+            FbxViewmodelPart outPart;
+            outPart.partIndex = static_cast<int>(pi);
+            if (!singleChunk) outPart.remap = chunk.verts;
 
             Mesh mesh{};
             const size_t nv = chunk.verts.size();
@@ -218,8 +262,8 @@ bool LoadFbxViewmodel(FbxViewmodel &vm, const std::string &path, std::string &er
                 RL_FREE(mesh.vertices); RL_FREE(mesh.normals);
                 RL_FREE(mesh.texcoords); RL_FREE(mesh.indices);
                 if (tex.id != 0 && ci == 0) UnloadTexture(tex);
-                error = "out of memory building mesh for '" + path + "'";
-                unloadFresh();
+                error = "out of memory building mesh for '" + model.path + "'";
+                unloadOut();
                 return false;
             }
             for (size_t i = 0; i < nv; i++) {
@@ -230,18 +274,74 @@ bool LoadFbxViewmodel(FbxViewmodel &vm, const std::string &path, std::string &er
             }
             std::memcpy(mesh.indices, chunk.indices.data(), ni * sizeof(unsigned short));
             UploadMesh(&mesh, dynamic);
-            out.mesh = mesh;
+            outPart.mesh = mesh;
 
-            out.material = LoadMaterialDefault();
-            out.material.maps[MATERIAL_MAP_DIFFUSE].color = ColorFromDiffuse(part.diffuse);
+            outPart.material = LoadMaterialDefault();
+            outPart.material.maps[MATERIAL_MAP_DIFFUSE].color = ColorFromDiffuse(part.diffuse);
             if (tex.id != 0 && ci == 0)
-                out.material.maps[MATERIAL_MAP_DIFFUSE].texture = tex;
-            fresh.parts.push_back(std::move(out));
+                outPart.material.maps[MATERIAL_MAP_DIFFUSE].texture = tex;
+            out.push_back(std::move(outPart));
         }
         // A part whose texture failed to attach to any chunk (no chunks at
         // all) still needs its texture freed.
         if (tex.id != 0 && chunks.empty()) UnloadTexture(tex);
     }
+    return true;
+}
+
+// Skin every GPU part from one evaluated node pose (shared by the viewmodel
+// and the clones: each source part is skinned once, chunks gather/remap).
+void SkinPartsInto(const FbxModel &model, std::vector<FbxViewmodelPart> &parts,
+                   const std::vector<FbxMat4> &nodeWorld) {
+    std::unordered_map<int, std::pair<std::vector<float>, std::vector<float>>> skinned;
+    for (FbxViewmodelPart &p : parts) {
+        if (p.partIndex < 0 || p.partIndex >= static_cast<int>(model.parts.size())) continue;
+        const FbxPart &part = model.parts[static_cast<size_t>(p.partIndex)];
+        auto [it, inserted] = skinned.try_emplace(p.partIndex);
+        if (inserted) FbxSkinPart(model, part, nodeWorld, it->second.first, it->second.second);
+        const std::vector<float> &fullPos = it->second.first;
+        const std::vector<float> &fullNrm = it->second.second;
+        if (p.remap.empty()) {
+            p.posBuf = fullPos;
+            p.nrmBuf = fullNrm;
+        } else {
+            p.posBuf.resize(p.remap.size() * 3);
+            p.nrmBuf.resize(p.remap.size() * 3);
+            for (size_t i = 0; i < p.remap.size(); i++) {
+                uint32_t src = p.remap[i] * 3;
+                if (src + 2 < fullPos.size()) {
+                    p.posBuf[i * 3 + 0] = fullPos[src + 0];
+                    p.posBuf[i * 3 + 1] = fullPos[src + 1];
+                    p.posBuf[i * 3 + 2] = fullPos[src + 2];
+                    p.nrmBuf[i * 3 + 0] = fullNrm[src + 0];
+                    p.nrmBuf[i * 3 + 1] = fullNrm[src + 1];
+                    p.nrmBuf[i * 3 + 2] = fullNrm[src + 2];
+                }
+            }
+        }
+        if (p.mesh.vertexCount > 0 && !p.posBuf.empty()) {
+            UpdateMeshBuffer(p.mesh, 0, p.posBuf.data(),
+                             static_cast<int>(p.posBuf.size() * sizeof(float)), 0);
+            UpdateMeshBuffer(p.mesh, 1, p.nrmBuf.data(),
+                             static_cast<int>(p.nrmBuf.size() * sizeof(float)), 0);
+        }
+    }
+}
+
+bool LoadFbxViewmodel(FbxViewmodel &vm, const std::string &path, std::string &error) {
+    UnloadFbxViewmodel(vm);
+
+    FbxModel model = LoadFbxModel(path);
+    if (!model.ok) {
+        error = model.error;
+        return false;
+    }
+
+    FbxViewmodel fresh;
+    fresh.path = path;
+    fresh.model = std::move(model);
+    const bool dynamic = fresh.model.Skinned() || !fresh.model.animations.empty();
+    if (!BuildGpuParts(fresh.model, dynamic, fresh.parts, error)) return false;
 
     fresh.player.Init(fresh.model);
     vm = std::move(fresh);
@@ -276,42 +376,7 @@ void FbxViewmodel::UpdatePose(float dt) {
     const int animIdx = player.playing ? player.anim : -1;
     const double t = player.playing ? player.time : 0.0;
     FbxEvaluateNodes(model, animIdx, t, nodeWorld);
-
-    // Skin each distinct source part once, then hand the result to its GPU
-    // chunk(s) (identity copy, or a gather through the chunk remap).
-    std::unordered_map<int, std::pair<std::vector<float>, std::vector<float>>> skinned;
-    for (FbxViewmodelPart &p : parts) {
-        if (p.partIndex < 0 || p.partIndex >= static_cast<int>(model.parts.size())) continue;
-        const FbxPart &part = model.parts[static_cast<size_t>(p.partIndex)];
-        auto [it, inserted] = skinned.try_emplace(p.partIndex);
-        if (inserted) FbxSkinPart(model, part, nodeWorld, it->second.first, it->second.second);
-        const std::vector<float> &fullPos = it->second.first;
-        const std::vector<float> &fullNrm = it->second.second;
-        if (p.remap.empty()) {
-            p.posBuf = fullPos;
-            p.nrmBuf = fullNrm;
-        } else {
-            p.posBuf.resize(p.remap.size() * 3);
-            p.nrmBuf.resize(p.remap.size() * 3);
-            for (size_t i = 0; i < p.remap.size(); i++) {
-                uint32_t src = p.remap[i] * 3;
-                if (src + 2 < fullPos.size()) {
-                    p.posBuf[i * 3 + 0] = fullPos[src + 0];
-                    p.posBuf[i * 3 + 1] = fullPos[src + 1];
-                    p.posBuf[i * 3 + 2] = fullPos[src + 2];
-                    p.nrmBuf[i * 3 + 0] = fullNrm[src + 0];
-                    p.nrmBuf[i * 3 + 1] = fullNrm[src + 1];
-                    p.nrmBuf[i * 3 + 2] = fullNrm[src + 2];
-                }
-            }
-        }
-        if (p.mesh.vertexCount > 0 && !p.posBuf.empty()) {
-            UpdateMeshBuffer(p.mesh, 0, p.posBuf.data(),
-                             static_cast<int>(p.posBuf.size() * sizeof(float)), 0);
-            UpdateMeshBuffer(p.mesh, 1, p.nrmBuf.data(),
-                             static_cast<int>(p.nrmBuf.size() * sizeof(float)), 0);
-        }
-    }
+    SkinPartsInto(model, parts, nodeWorld);
 }
 
 void FbxViewmodel::Draw(const Matrix &placement) const {
@@ -348,6 +413,67 @@ Matrix FbxViewmodelPlacement(Vector3 origin, Vector3 camRight, Vector3 camUp, Ve
     m.m8 = back.x * s;   m.m9 = back.y * s;   m.m10 = back.z * s;   m.m11 = 0.0f;
     m.m12 = origin.x;    m.m13 = origin.y;    m.m14 = origin.z;     m.m15 = 1.0f;
     return m;
+}
+
+
+// ------------------------------------------------------------ third person
+
+bool FbxClone::Build(const FbxModel &model) {
+    Unload();
+    std::string error;
+    const bool dynamic = model.Skinned() || !model.animations.empty();
+    if (!BuildGpuParts(model, dynamic, parts, error)) return false;
+    player.Init(model);
+    ready = true;
+    return true;
+}
+
+void FbxClone::Unload() {
+    for (FbxViewmodelPart &p : parts) {
+        if (p.mesh.vertexCount > 0) UnloadMesh(p.mesh);
+        if (p.material.maps) UnloadMaterial(p.material);
+        p = FbxViewmodelPart{};
+    }
+    parts.clear();
+    player = FbxAnimPlayer{};
+    ready = false;
+}
+
+void FbxClone::UpdatePose(const FbxModel &model, float dt) {
+    if (!ready) return;
+    player.Update(model, dt);
+    if (!player.poseDirty) return;
+    player.poseDirty = false;
+    const int animIdx = player.playing ? player.anim : -1;
+    const double t = player.playing ? player.time : 0.0;
+    std::vector<FbxMat4> nodeWorld;
+    FbxEvaluateNodes(model, animIdx, t, nodeWorld);
+    SkinPartsInto(model, parts, nodeWorld);
+}
+
+void FbxClone::Draw(const Matrix &placement) const {
+    if (!ready) return;
+    for (const FbxViewmodelPart &p : parts) {
+        if (p.mesh.vertexCount > 0)
+            DrawMesh(p.mesh, p.material, placement);
+    }
+}
+
+Matrix FbxThirdPersonPlacement(const Vec3 &feet, float yaw, float pitch, float scale) {
+    Vec3 right = RightFromYaw(yaw);
+    Vec3 horizFwd{std::sin(yaw), 0.0f, -std::cos(yaw)};
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    Vec3 fwd = horizFwd * cp + Vec3{0, 1, 0} * sp;
+    Vec3 back = fwd * -1.0f;
+    Vec3 up = Normalize(Cross(back, right));
+    if (LengthSq(up) < 0.5f) up = {0, 1, 0};
+    Vec3 origin = feet + Vec3{0, 1.22f, 0} + horizFwd * 0.28f + right * 0.24f;
+    FbxViewmodelTune tune;
+    tune.scale = std::max(0.0001f, scale);
+    return FbxViewmodelPlacement({origin.x, origin.y, origin.z},
+                                 {right.x, right.y, right.z},
+                                 {up.x, up.y, up.z},
+                                 {back.x, back.y, back.z}, tune);
 }
 
 } // namespace rc

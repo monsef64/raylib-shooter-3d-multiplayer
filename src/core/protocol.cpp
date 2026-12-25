@@ -225,15 +225,15 @@ std::vector<uint8_t> MakeServerInfo(const std::string &name, const std::string &
     return w.data;
 }
 
-std::vector<uint8_t> MakeRocketFire(uint32_t ownerId, uint32_t seq) {
-    Writer w = Begin(Pkt::RocketFire);
+std::vector<uint8_t> MakeGrenadeFire(uint32_t ownerId, uint32_t seq) {
+    Writer w = Begin(Pkt::GrenadeFire);
     w.U32(ownerId);
     w.U32(seq);
     return w.data;
 }
-std::vector<uint8_t> MakeRocketState(uint32_t ownerId, uint32_t seq, const rc::Vec3 &pos,
+std::vector<uint8_t> MakeGrenadeState(uint32_t ownerId, uint32_t seq, const rc::Vec3 &pos,
                                      const rc::Vec3 &vel, bool alive) {
-    Writer w = Begin(Pkt::RocketState);
+    Writer w = Begin(Pkt::GrenadeState);
     w.U32(ownerId);
     w.U32(seq);
     w.Vec3(pos);
@@ -251,11 +251,11 @@ std::vector<uint8_t> MakePickupSync(bool available) {
     w.U8(available ? 1 : 0);
     return w.data;
 }
-std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t rockets) {
+std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t specialAmmo) {
     Writer w = Begin(Pkt::WeaponSync);
     w.U32(playerId);
     w.U8(weapon);
-    w.U8(rockets);
+    w.U8(specialAmmo);
     return w.data;
 }
 
@@ -391,16 +391,16 @@ bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out) {
     out.text = r.Str();
     return r.ok;
 }
-bool ParseRocketFire(const std::vector<uint8_t> &data, RocketFireMsg &out) {
-    if (!HeaderOk(data, Pkt::RocketFire)) return false;
+bool ParseGrenadeFire(const std::vector<uint8_t> &data, GrenadeFireMsg &out) {
+    if (!HeaderOk(data, Pkt::GrenadeFire)) return false;
     Reader r(data.data(), data.size());
     r.U8();
     out.ownerId = r.U32();
     out.seq = r.U32();
     return r.ok;
 }
-bool ParseRocketState(const std::vector<uint8_t> &data, RocketStateMsg &out) {
-    if (!HeaderOk(data, Pkt::RocketState)) return false;
+bool ParseGrenadeState(const std::vector<uint8_t> &data, GrenadeStateMsg &out) {
+    if (!HeaderOk(data, Pkt::GrenadeState)) return false;
     Reader r(data.data(), data.size());
     r.U8();
     out.ownerId = r.U32();
@@ -430,7 +430,7 @@ bool ParseWeaponSync(const std::vector<uint8_t> &data, WeaponSyncMsg &out) {
     r.U8();
     out.playerId = r.U32();
     out.weapon = r.U8();
-    out.rockets = r.U8();
+    out.specialAmmo = r.U8();
     return r.ok;
 }
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out) {

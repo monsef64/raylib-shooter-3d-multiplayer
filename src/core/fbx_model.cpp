@@ -169,16 +169,31 @@ FbxMat4 FbxMat4FromTRS(const Vec3 &pos, const float quat[4], const Vec3 &scale) 
 
 FbxAnimKind ClassifyFbxAnim(const std::string &name) {
     std::string n = LowerAscii(name);
-    if (Contains(n, "reload")) return FbxAnimKind::Reload;
-    if (Contains(n, "shoot") || Contains(n, "shot") || Contains(n, "fire"))
-        return FbxAnimKind::Shoot;
-    if (Contains(n, "swing") || Contains(n, "slash") || Contains(n, "attack") ||
-        Contains(n, "chop") || Contains(n, "stab"))
+    const bool hasAds = Contains(n, "ads") || Contains(n, "aim") || Contains(n, "scope") ||
+                        Contains(n, "sight");
+    const bool fires = Contains(n, "shoot") || Contains(n, "shot") || Contains(n, "fire");
+    // Most specific first: "aim down sight fire" must not fall through to the
+    // plain "shoot" test below, and "melee attack" must not land in Equip.
+    if (hasAds && fires) return FbxAnimKind::AdsShoot;
+    if (Contains(n, "throw") || Contains(n, "toss") || Contains(n, "grenade"))
+        return FbxAnimKind::Throw;
+    if (Contains(n, "melee") || Contains(n, "swing") || Contains(n, "slash") ||
+        Contains(n, "chop") || Contains(n, "stab") || Contains(n, "knife"))
         return FbxAnimKind::Swing;
+    if (fires) return FbxAnimKind::Shoot;
+    if (Contains(n, "reload")) return FbxAnimKind::Reload;
+    if (hasAds) return FbxAnimKind::Ads;
+    if (Contains(n, "holster") || Contains(n, "putaway") || Contains(n, "put away") ||
+        Contains(n, "lower"))
+        return FbxAnimKind::Holster;
     if (Contains(n, "equip") || Contains(n, "draw") || Contains(n, "raise") ||
-        Contains(n, "switch") || Contains(n, "deploy"))
+        Contains(n, "switch") || Contains(n, "deploy") || Contains(n, "unsheath"))
         return FbxAnimKind::Equip;
+    if (Contains(n, "jump") || Contains(n, "leap")) return FbxAnimKind::Jump;
+    if (Contains(n, "run") || Contains(n, "sprint")) return FbxAnimKind::Run;
+    if (Contains(n, "walk")) return FbxAnimKind::Walk;
     if (Contains(n, "inspect")) return FbxAnimKind::Inspect;
+    if (Contains(n, "attack")) return FbxAnimKind::Swing; // generic attack = melee here
     if (Contains(n, "idle") || Contains(n, "default") || Contains(n, "neutral") ||
         Contains(n, "stand") || Contains(n, "none"))
         return FbxAnimKind::Idle;

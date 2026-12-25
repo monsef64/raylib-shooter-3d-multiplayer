@@ -11,7 +11,7 @@
 
 namespace rc {
 
-inline constexpr uint32_t kProtocolVersion = 4; // v4: input-based movement + prediction ack, vehicles
+inline constexpr uint32_t kProtocolVersion = 5; // v5: knife/sniper/grenade weapons (RPG removed), grenade throw packets
 inline constexpr uint32_t kMaxPlayers = 12;  // simultaneous real players (host + clients)
 inline constexpr uint32_t kMaxBots = 100000;  // host-simulated bots (not counted above)
 inline constexpr uint32_t kBotIdBase = 1000000u; // bot ids are kBotIdBase + slot
@@ -34,11 +34,11 @@ enum class Pkt : uint8_t {
     Ping = 12,       // client -> host : ticket u32
     Pong = 13,       // host -> client : ticket u32
     ServerInfo = 14, // LAN announce   : name str, map str, players u32, maxPlayers u32
-    RocketFire = 15, // client -> host : ownerId u32, seq u32
-    RocketState = 16,// host -> all    : ownerId u32, seq u32, pos vec3, vel vec3, alive u8 (20 Hz)
+    GrenadeFire = 15, // client -> host : ownerId u32, seq u32 (throw request)
+    GrenadeState = 16,// host -> all    : ownerId u32, seq u32, pos vec3, vel vec3, alive u8 (20 Hz)
     Explosion = 17,  // host -> all    : pos vec3
-    PickupSync = 18, // host -> all    : available u8 (RPG pickup)
-    WeaponSync = 19, // host -> all    : playerId u32, weapon u8, rockets u8
+    PickupSync = 18, // host -> all    : available u8 (sniper pickup)
+    WeaponSync = 19, // host -> all    : playerId u32, weapon u8, specialAmmo u8 (grenades carried)
     Input = 20,      // client -> host : seq u32, yaw/pitch f32, wishX/Z f32, buttons u8,
                      //                  lean s8, vehThr s8, vehSteer s8 (60 Hz, x2 redundant)
     VehicleSync = 21, // host -> all   : id u8, pos vec3, yaw f32, speed f32, driverId u32
@@ -109,12 +109,12 @@ std::vector<uint8_t> MakePing(uint32_t ticket);
 std::vector<uint8_t> MakePong(uint32_t ticket);
 std::vector<uint8_t> MakeServerInfo(const std::string &name, const std::string &mapName,
                                     uint32_t players, uint32_t maxPlayers);
-std::vector<uint8_t> MakeRocketFire(uint32_t ownerId, uint32_t seq);
-std::vector<uint8_t> MakeRocketState(uint32_t ownerId, uint32_t seq, const rc::Vec3 &pos,
+std::vector<uint8_t> MakeGrenadeFire(uint32_t ownerId, uint32_t seq);
+std::vector<uint8_t> MakeGrenadeState(uint32_t ownerId, uint32_t seq, const rc::Vec3 &pos,
                                      const rc::Vec3 &vel, bool alive);
 std::vector<uint8_t> MakeExplosion(const rc::Vec3 &pos);
 std::vector<uint8_t> MakePickupSync(bool available);
-std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t rockets);
+std::vector<uint8_t> MakeWeaponSync(uint32_t playerId, uint8_t weapon, uint8_t specialAmmo);
 std::vector<uint8_t> MakeInput(uint32_t seq, float yaw, float pitch, float wishX, float wishZ,
                                uint8_t buttons, int8_t lean, int8_t vehThr, int8_t vehSteer);
 std::vector<uint8_t> MakeVehicleSync(uint8_t id, const rc::Vec3 &pos, float yaw, float speed,
@@ -165,14 +165,14 @@ bool ParseVehicleAction(const std::vector<uint8_t> &data, VehicleActionMsg &out)
 bool ParseHealthSync(const std::vector<uint8_t> &data, HealthSyncMsg &out);
 bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out);
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out);
-struct RocketFireMsg { uint32_t ownerId = 0, seq = 0; };
-struct RocketStateMsg { uint32_t ownerId = 0, seq = 0; rc::Vec3 pos, vel; bool alive = false; };
+struct GrenadeFireMsg { uint32_t ownerId = 0, seq = 0; };
+struct GrenadeStateMsg { uint32_t ownerId = 0, seq = 0; rc::Vec3 pos, vel; bool alive = false; };
 struct ExplosionMsg { rc::Vec3 pos; };
 struct PickupSyncMsg { bool available = false; };
-struct WeaponSyncMsg { uint32_t playerId = 0; uint8_t weapon = 0, rockets = 0; };
+struct WeaponSyncMsg { uint32_t playerId = 0; uint8_t weapon = 0, specialAmmo = 0; };
 
-bool ParseRocketFire(const std::vector<uint8_t> &data, RocketFireMsg &out);
-bool ParseRocketState(const std::vector<uint8_t> &data, RocketStateMsg &out);
+bool ParseGrenadeFire(const std::vector<uint8_t> &data, GrenadeFireMsg &out);
+bool ParseGrenadeState(const std::vector<uint8_t> &data, GrenadeStateMsg &out);
 bool ParseExplosion(const std::vector<uint8_t> &data, ExplosionMsg &out);
 bool ParsePickupSync(const std::vector<uint8_t> &data, PickupSyncMsg &out);
 bool ParseWeaponSync(const std::vector<uint8_t> &data, WeaponSyncMsg &out);

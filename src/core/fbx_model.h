@@ -85,7 +85,12 @@ struct FbxAnimation {
 };
 
 // Gameplay slot an animation stack fills, matched from its name.
-enum class FbxAnimKind { None, Idle, Shoot, Reload, Equip, Swing, Inspect };
+// Animation stack names in real packs vary wildly ("Aim Down Sight Fire",
+// "AR_Shoot_ADS", "Take 001"...). Classification is substring based on the
+// lower-cased stack name, most specific first: ADS-fire before fire before
+// ads/aim; melee/throw before generic attack verbs.
+enum class FbxAnimKind { None, Idle, Shoot, Ads, AdsShoot, Reload, Equip, Holster, Swing,
+                         Throw, Walk, Run, Jump, Inspect };
 FbxAnimKind ClassifyFbxAnim(const std::string &name);
 
 struct FbxSkinDeformer {

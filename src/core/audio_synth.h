@@ -29,8 +29,9 @@ PcmSfx GenerateReload();      // mag out / mag in / charging-handle clicks
 PcmSfx GenerateEmptyClick();  // dry-fire click
 PcmSfx GenerateSpawnBlip();   // soft respawn cue
 PcmSfx GeneratePistolShot();  // short sharp crack
-PcmSfx GenerateKatanaSwing(); // metallic whoosh
-PcmSfx GenerateRocketLaunch();// RPG whoosh + thump
+PcmSfx GenerateKatanaSwing(); // knife whoosh (legacy name)
+PcmSfx GenerateSniperShot();  // heavy long crack + echo tail
+PcmSfx GenerateGrenadeThrow();// hand throw whoosh
 PcmSfx GenerateExplosionBoom();// deep explosion rumble
 PcmSfx GeneratePickupChime(); // pickup jingle
 

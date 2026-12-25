@@ -284,16 +284,17 @@ static void TestProtocol() {
         CHECK(ParseShot(MakeShot(3, 42, {0, 1.6f, 0}, {0, 0, -1}, 2), m));
         CHECK(m.weapon == 2);
     }
-    // RPG / pickup / weapon-sync round-trips.
+    // Grenade / pickup / weapon-sync round-trips.
     {
-        RocketFireMsg rf;
-        CHECK(ParseRocketFire(MakeRocketFire(5, 99), rf));
-        CHECK(rf.ownerId == 5 && rf.seq == 99);
-        RocketStateMsg rs;
-        CHECK(ParseRocketState(MakeRocketState(5, 99, {1, 2, 3}, {0, 0, -42}, true), rs));
-        CHECK(rs.alive && rs.ownerId == 5);
-        CHECK_NEAR(rs.pos.y, 2.0f, 1e-5f);
-        CHECK_NEAR(rs.vel.z, -42.0f, 1e-5f);
+        GrenadeFireMsg gf;
+        CHECK(ParseGrenadeFire(MakeGrenadeFire(5, 99), gf));
+        CHECK(gf.ownerId == 5 && gf.seq == 99);
+        GrenadeStateMsg gs;
+        CHECK(ParseGrenadeState(MakeGrenadeState(5, 99, {1, 2, 3}, {0, 8, -14}, true), gs));
+        CHECK(gs.alive && gs.ownerId == 5);
+        CHECK_NEAR(gs.pos.y, 2.0f, 1e-5f);
+        CHECK_NEAR(gs.vel.y, 8.0f, 1e-5f);
+        CHECK_NEAR(gs.vel.z, -14.0f, 1e-5f);
         ExplosionMsg ex;
         CHECK(ParseExplosion(MakeExplosion({-4, 1, 7}), ex));
         CHECK_NEAR(ex.pos.x, -4.0f, 1e-5f);
@@ -302,9 +303,9 @@ static void TestProtocol() {
         CHECK(ps.available);
         WeaponSyncMsg ws;
         CHECK(ParseWeaponSync(MakeWeaponSync(8, 3, 2), ws));
-        CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.rockets == 2);
-        CHECK(!ParseRocketState(MakeExplosion({0, 0, 0}), rs));
-        CHECK(kProtocolVersion == 4);
+        CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.specialAmmo == 2);
+        CHECK(!ParseGrenadeState(MakeExplosion({0, 0, 0}), gs));
+        CHECK(kProtocolVersion == 5);
         CHECK(kMaxBots == 100000);
         {   // Input / vehicle packets round-trip (protocol v4).
             auto inp = MakeInput(77, 1.25f, -0.5f, 0.3f, -0.9f, kInJump | kInSprint, -40, 100, -25);
@@ -401,8 +402,11 @@ static void TestAudio() {
     CHECK(PeakAbs(pistol) > 0.6f && pistol.Duration() > 0.1f && pistol.Duration() < 0.25f);
     PcmSfx katana = GenerateKatanaSwing();
     CHECK(PeakAbs(katana) > 0.5f && katana.Duration() > 0.15f);
-    PcmSfx rocket = GenerateRocketLaunch();
-    CHECK(PeakAbs(rocket) > 0.6f && rocket.Duration() > 0.3f);
+    PcmSfx sniperShot = GenerateSniperShot();
+    CHECK(PeakAbs(sniperShot) > 0.6f && sniperShot.Duration() > 0.5f);
+    PcmSfx grenadeThrow = GenerateGrenadeThrow();
+    CHECK(PeakAbs(grenadeThrow) > 0.4f && grenadeThrow.Duration() > 0.15f &&
+          grenadeThrow.Duration() < 0.45f);
     PcmSfx boom = GenerateExplosionBoom();
     CHECK(PeakAbs(boom) > 0.7f && boom.Duration() > 0.6f);
     PcmSfx pickup = GeneratePickupChime();
@@ -440,7 +444,9 @@ static void TestSettings() {
     s.jumpKey = 44;    // ',' rebound
     s.interactKey = 75; // 'K'
     s.viewmodelM4 = "assets/models/viewmodels/m4.fbx";
-    s.viewmodelRpg = "C:/packs/rpg.fbx";
+    s.viewmodelSniper = "C:/packs/sniper.fbx";
+    s.viewmodelKnife = "assets/models/knife.fbx";
+    s.viewmodelGrenade = "assets/models/throwable_grenade.fbx";
     s.vmOffsetX = 0.25f;
     s.vmOffsetY = -0.1f;
     s.vmYawDeg = 90.0f;
@@ -466,7 +472,9 @@ static void TestSettings() {
     CHECK(loaded.jumpKey == 44 && loaded.interactKey == 75);
     CHECK(Settings().jumpKey == 32); // SPACE by default
     CHECK(loaded.viewmodelM4 == "assets/models/viewmodels/m4.fbx");
-    CHECK(loaded.viewmodelRpg == "C:/packs/rpg.fbx");
+    CHECK(loaded.viewmodelSniper == "C:/packs/sniper.fbx");
+    CHECK(loaded.viewmodelKnife == "assets/models/knife.fbx");
+    CHECK(loaded.viewmodelGrenade == "assets/models/throwable_grenade.fbx");
     CHECK(loaded.viewmodelPistol.empty()); // unset paths stay empty (= auto-discover)
     CHECK_NEAR(loaded.vmOffsetX, 0.25f, 1e-4f);
     CHECK_NEAR(loaded.vmOffsetY, -0.1f, 1e-4f);
@@ -533,6 +541,19 @@ static void TestFbxModels() {
     CHECK(ClassifyFbxAnim("draw_weapon") == FbxAnimKind::Equip);
     CHECK(ClassifyFbxAnim("katana_slash") == FbxAnimKind::Swing);
     CHECK(ClassifyFbxAnim("Inspect") == FbxAnimKind::Inspect);
+    CHECK(ClassifyFbxAnim("Aim Down Sight Fire") == FbxAnimKind::AdsShoot);
+    CHECK(ClassifyFbxAnim("AR_Shoot_ADS") == FbxAnimKind::AdsShoot);
+    CHECK(ClassifyFbxAnim("Aim Down Sight") == FbxAnimKind::Ads);
+    CHECK(ClassifyFbxAnim("ads_idle") == FbxAnimKind::Ads);
+    CHECK(ClassifyFbxAnim("Fire") == FbxAnimKind::Shoot);
+    CHECK(ClassifyFbxAnim("Holster Weapon") == FbxAnimKind::Holster);
+    CHECK(ClassifyFbxAnim("Draw Weapon") == FbxAnimKind::Equip);
+    CHECK(ClassifyFbxAnim("Melee attack") == FbxAnimKind::Swing);
+    CHECK(ClassifyFbxAnim("Throw Grenade") == FbxAnimKind::Throw);
+    CHECK(ClassifyFbxAnim("grenade_throw") == FbxAnimKind::Throw);
+    CHECK(ClassifyFbxAnim("Walk") == FbxAnimKind::Walk);
+    CHECK(ClassifyFbxAnim("Run") == FbxAnimKind::Run);
+    CHECK(ClassifyFbxAnim("Jump") == FbxAnimKind::Jump);
     CHECK(ClassifyFbxAnim("Take 001") == FbxAnimKind::None);
     CHECK(ClassifyFbxAnim("Wiggle") == FbxAnimKind::None);
 
@@ -703,18 +724,27 @@ static void TestWeapons() {
     CHECK(WeaponDefOf(WeaponId::M4).hitscan);
     CHECK(WeaponDefOf(WeaponId::Pistol).magSize == 12);
     CHECK(WeaponDefOf(WeaponId::Pistol).damage > WeaponDefOf(WeaponId::M4).damage);
-    CHECK(WeaponDefOf(WeaponId::Katana).magSize == 0);
-    CHECK(!WeaponDefOf(WeaponId::Katana).hitscan);
-    CHECK(WeaponDefOf(WeaponId::Katana).range < 3.0f);
-    CHECK(WeaponDefOf(WeaponId::Katana).damage == 55);
-    CHECK(WeaponDefOf(WeaponId::Rpg).magSize == 1);
-    CHECK(kRocketSpeed > 30.0f);
-    CHECK(kRocketSplashRadius > 4.0f);
-    CHECK(kRocketMaxDamage >= 100.0f);
-    CHECK(kRpgRocketsOnPickup == 3);
-    CHECK_NEAR(kRpgPickupPos.x, 0.0f, 1e-6f);
-    CHECK_NEAR(kRpgPickupPos.y, 1.5f, 1e-6f);
-    CHECK_NEAR(kRpgPickupPos.z, 0.0f, 1e-6f);
+    CHECK(WeaponDefOf(WeaponId::Knife).magSize == 0);
+    CHECK(!WeaponDefOf(WeaponId::Knife).hitscan);
+    CHECK(WeaponDefOf(WeaponId::Knife).range < 3.0f);
+    CHECK(WeaponDefOf(WeaponId::Knife).damage == 55);
+    CHECK(WeaponDefOf(WeaponId::Sniper).magSize == 5);
+    CHECK(WeaponDefOf(WeaponId::Sniper).hitscan);
+    CHECK(WeaponDefOf(WeaponId::Sniper).damage >= 90);        // one-shot body kill range
+    CHECK(WeaponDefOf(WeaponId::Sniper).headshotDamage >= 200);
+    CHECK(WeaponDefOf(WeaponId::Sniper).range >= 400.0f);
+    CHECK(WeaponDefOf(WeaponId::Sniper).adsFov < 40.0f);      // tight scope zoom
+    CHECK(!WeaponDefOf(WeaponId::Grenade).hitscan);
+    CHECK(WeaponDefOf(WeaponId::Grenade).magSize == 0);
+    CHECK(kGrenadeThrowSpeed > 12.0f);
+    CHECK(kGrenadeSplashRadius > 4.0f);
+    CHECK(kGrenadeMaxDamage >= 90.0f);
+    CHECK(kGrenadeFuseSeconds > 1.0f && kGrenadeFuseSeconds < 5.0f);
+    CHECK(kGrenadesOnSpawn == 3);
+    CHECK_NEAR(kSniperPickupPos.x, 0.0f, 1e-6f); // centre of the map
+    CHECK_NEAR(kSniperPickupPos.y, 1.5f, 1e-6f);
+    CHECK_NEAR(kSniperPickupPos.z, 0.0f, 1e-6f);
+    CHECK(kSniperPickupRespawnSeconds >= 10.0f);
 }
 
 static void TestRecoilAndSkills() {
@@ -729,7 +759,8 @@ static void TestRecoilAndSkills() {
     CHECK_NEAR(later.yaw, m4.recoilPattern[6] * 0.75f, 1e-6f);
     RecoilImpulse jittery = RecoilForShot(m4, 3, 1.0f);
     CHECK_NEAR(jittery.yaw - RecoilForShot(m4, 3, 0.0f).yaw, m4.recoilYawRand, 1e-6f);
-    CHECK(WeaponDefOf(WeaponId::Katana).recoilPitch == 0.0f);
+    CHECK(WeaponDefOf(WeaponId::Knife).recoilPitch == 0.0f);
+    CHECK(WeaponDefOf(WeaponId::Sniper).recoilPitch > WeaponDefOf(WeaponId::M4).recoilPitch);
 
     // Skill presets get strictly harder.
     CHECK(BotSkillPresetOf(0).aimErrMul > BotSkillPresetOf(1).aimErrMul);
