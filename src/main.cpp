@@ -903,8 +903,17 @@ void main()
     // centered preview of the selected weapon's model with sliders/keys.
     bool vmTunerOpen = false;
     WeaponId vmTunerWeapon = WeaponId::M4;
-    float tunerOrbitYaw = 0.7f, tunerOrbitPitch = 0.3f, tunerDist = 1.15f;
+    float tunerOrbitYaw = 0.0f, tunerOrbitPitch = 0.0f, tunerPull = 0.0f;
     float tunerSaveTimer = 0.0f;
+    struct TunerWin {
+        float x = 0, y = 0, w = 340;
+        bool folded = false, dragging = false, inited = false;
+        float dragDX = 0, dragDY = 0;
+    };
+    TunerWin tunerWinPos;   // placement sliders window (draggable, foldable)
+    TunerWin tunerAnimWin;  // animation mapping window
+    const float kTunerBodyH = 440.0f;
+    const float kTunerAnimBodyH = 336.0f;
     float swingTimer = 0.0f;
     double dryToastAt = -100.0;
     float fireCooldown = 0.0f;
@@ -1176,6 +1185,36 @@ void main()
     for (const auto &entry : vmStartupLog) AddConsoleLine(entry.first, entry.second);
 
     // ---- FBX viewmodel helpers ------------------------------------------------
+    struct VmAnimAction { const char *key; const char *label; FbxAnimKind kind; };
+    const VmAnimAction kVmAnimActions[12] = {
+        {"idle", "Idle", FbxAnimKind::Idle},
+        {"shoot", "Shoot / Fire", FbxAnimKind::Shoot},
+        {"ads", "Aim Down Sight", FbxAnimKind::Ads},
+        {"adsfire", "ADS Fire", FbxAnimKind::AdsShoot},
+        {"reload", "Reload", FbxAnimKind::Reload},
+        {"equip", "Draw Weapon", FbxAnimKind::Equip},
+        {"holster", "Holster", FbxAnimKind::Holster},
+        {"melee", "Melee Attack", FbxAnimKind::Swing},
+        {"throw", "Throw Grenade", FbxAnimKind::Throw},
+        {"walk", "Walk", FbxAnimKind::Walk},
+        {"run", "Run", FbxAnimKind::Run},
+        {"jump", "Jump", FbxAnimKind::Jump}};
+    // Resolve each action slot: user override (by stack name) when set and
+    // found, otherwise auto-detect by name classification.
+    auto ApplyVmAnimOverrides = [&](WeaponId w) {
+        FbxViewmodel &vm = viewmodels[static_cast<size_t>(w)];
+        if (!vm.ready) return;
+        for (int a = 0; a < 12; a++) {
+            const std::string &ov = settings.vmAnim[static_cast<size_t>(w)][a];
+            int idx = ov.empty() ? -1 : FbxFindAnimationByName(vm.model, ov);
+            if (idx < 0) idx = FbxFindAnimation(vm.model, kVmAnimActions[a].kind);
+            vm.player.SetAnim(kVmAnimActions[a].kind, idx);
+        }
+        vm.player.poseDirty = true;
+    };
+    for (int i = 0; i < static_cast<int>(WeaponId::Count); i++)
+        ApplyVmAnimOverrides(static_cast<WeaponId>(i)); // startup-loaded models
+
     auto VmLoadFor = [&](WeaponId w, const std::string &path, bool savePath) -> bool {
         const int idx = static_cast<int>(w);
         std::string err;
@@ -1187,6 +1226,7 @@ void main()
             VmSetSettingsPath(idx, path);
             settings.Save();
         }
+        ApplyVmAnimOverrides(w);
         AddConsoleLine("FBX viewmodel " + std::string(vmWeaponLabels[idx]) + " loaded: " + path +
                            " (" + VmInfoString(viewmodels[idx]) + ").",
                        1);
@@ -1236,6 +1276,18 @@ void main()
     auto OpenVmTuner = [&](WeaponId w) {
         vmTunerWeapon = w;
         vmTunerOpen = true;
+        tunerOrbitYaw = 0.0f;
+        tunerOrbitPitch = 0.0f;
+        tunerPull = 0.0f;
+        if (!tunerWinPos.inited) {
+            tunerWinPos.x = static_cast<float>(GetScreenWidth()) - tunerWinPos.w - 18.0f;
+            tunerWinPos.y = 60.0f;
+            tunerWinPos.inited = true;
+            tunerAnimWin.w = 380.0f;
+            tunerAnimWin.x = 16.0f;
+            tunerAnimWin.y = 60.0f;
+            tunerAnimWin.inited = true;
+        }
         SetConsoleOpen(false);
         EnableCursor();
         FbxViewmodel &tvm = viewmodels[static_cast<size_t>(w)];
@@ -2852,7 +2904,8 @@ void main()
             AddConsoleLine("  unloadviewmodel <weapon|all>  back to box viewmodel");
             AddConsoleLine("  vm_anim / vm_play <name>      list / play FBX animations");
             AddConsoleLine("  vm_offset/vm_rotate/vm_scale/vm_reset  tune FBX placement (current weapon)");
-            AddConsoleLine("  vmtune [weapon]     interactive viewmodel positioner (sliders + keys)");
+            AddConsoleLine("  vmtune [weapon]     interactive viewmodel tuner (windows, sliders, anims)");
+            AddConsoleLine("  vm_setanim <action> <stack|auto>  set the animation for an action");
           AddConsoleLine("  botskill <level>  novice|average|veteran|elite (host)");
             AddConsoleLine("  map / version / echo <text> / clear");
         } else if (cmd == "clear") {
@@ -3161,6 +3214,36 @@ void main()
             settings.Save();
             AddConsoleLine(std::string("Viewmodel tune reset for ") + vmWeaponLabels[i] + ".", 1);
             vmTuneLine();
+        } else if (cmd == "vm_setanim") {
+            // vm_setanim <action> <stack name...> | auto   (current weapon)
+            const size_t sp = arg.find(' ');
+            std::string actTok = sp == std::string::npos ? arg : arg.substr(0, sp);
+            std::string stack = sp == std::string::npos ? "" : arg.substr(sp + 1);
+            while (!stack.empty() && stack[0] == ' ') stack.erase(stack.begin());
+            for (char &c : actTok) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            int act = -1;
+            for (int a = 0; a < 12 && act < 0; a++)
+                if (actTok == kVmAnimActions[a].key) act = a;
+            if (act < 0 && actTok == "fire") act = 1;
+            if (act < 0 && actTok == "draw") act = 5;
+            if (act < 0 && (actTok == "swing" || actTok == "attack")) act = 7;
+            if (act < 0) {
+                AddConsoleLine("Usage: vm_setanim <idle|shoot|ads|adsfire|reload|equip|"
+                               "holster|melee|throw|walk|run|jump> <stack name|auto>", 2);
+            } else {
+                const size_t wi = static_cast<size_t>(localWeapon);
+                settings.vmAnim[wi][act] = (stack == "auto") ? "" : stack;
+                settings.Save();
+                ApplyVmAnimOverrides(localWeapon);
+                FbxViewmodel &vm = viewmodels[wi];
+                int cur = vm.ready ? vm.player.AnimFor(kVmAnimActions[act].kind) : -1;
+                AddConsoleLine(std::string(vmWeaponLabels[wi]) + " " + kVmAnimActions[act].label +
+                                   " -> " +
+                                   (cur >= 0 ? vm.model.animations[static_cast<size_t>(cur)].name
+                                             : "(none - no such stack?)"),
+                               1);
+                if (act == 0 && vm.ready) vm.player.PlayIdle(vm.model);
+            }
         } else if (cmd == "vmtune") {
             if (arg == "off") {
                 CloseVmTuner();
@@ -3565,10 +3648,16 @@ void main()
                     settings.Save();
                     tunerSaveTimer = 0.3f;
                 }
-                // Drag outside the panel orbits the preview; wheel zooms it.
-                const float panelX = static_cast<float>(GetScreenWidth()) - 348.0f;
+                // Drag outside the windows orbits the model in place; the
+                // wheel pulls the preview toward/away from the camera.
                 Vector2 mp = GetMousePosition();
-                bool overPanel = mp.x >= panelX && mp.y >= 56.0f && mp.y <= 580.0f;
+                auto overWin = [&](const TunerWin &win, float bodyH) {
+                    float hh = win.folded ? 30.0f : 30.0f + bodyH;
+                    return mp.x >= win.x && mp.x <= win.x + win.w && mp.y >= win.y &&
+                           mp.y <= win.y + hh;
+                };
+                bool overPanel = overWin(tunerWinPos, kTunerBodyH) ||
+                                 overWin(tunerAnimWin, kTunerAnimBodyH);
                 if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overPanel) {
                     Vector2 md = GetMouseDelta();
                     tunerOrbitYaw -= md.x * 0.008f;
@@ -3576,7 +3665,7 @@ void main()
                 }
                 float twheel = GetMouseWheelMove();
                 if (twheel != 0.0f)
-                    tunerDist = std::max(0.45f, std::min(3.0f, tunerDist - twheel * 0.12f));
+                    tunerPull = std::max(-0.25f, std::min(1.2f, tunerPull - twheel * 0.08f));
             }
             // Mouse look. While driving, the mouse orbits the chase camera
             // around the car instead of turning the (seated) player.
@@ -4784,12 +4873,10 @@ void main()
                     origin = origin * (1.0f - adsAmount) + (camPos + camFwd * 0.35f) * adsAmount;
                 FbxViewmodelTune tune = VmTuneFor(drawWeapon);
                 if (vmTunerOpen) {
-                    // Centered, orbiting preview of the weapon being tuned.
-                    const size_t di = static_cast<size_t>(drawWeapon);
-                    origin = camPos + camFwd * tunerDist +
-                             camRight * settings.vmOffX[di] + camUp * settings.vmOffY[di] +
-                             camFwd * settings.vmOffZ[di];
-                    tune.scale *= 1.6f;
+                    // True first-person placement (exactly where the weapon
+                    // sits in gameplay); wheel pulls it toward/away from the
+                    // camera, drag orbits the model in place for inspection.
+                    origin += camFwd * tunerPull;
                     extraYaw += tunerOrbitYaw;
                     extraPitch += tunerOrbitPitch;
                 }
@@ -5079,100 +5166,211 @@ void main()
                 }
             }
 
-            // Viewmodel tuner panel (console `vmtune`).
+            // Viewmodel tuner windows (console `vmtune`): placement sliders
+            // + per-action animation mapping. Title bars drag the windows;
+            // the -/+ button folds them.
             if (vmTunerOpen) {
-                const size_t ti = static_cast<size_t>(vmTunerWeapon);
-                const float pw = 330.0f, px = sw - pw - 18.0f, py = 60.0f, ph = 512.0f;
                 Vector2 mp = GetMousePosition();
-                DrawRectangle(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
-                              static_cast<int>(ph), Color{12, 14, 18, 232});
-                DrawRectangleLines(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
-                                   static_cast<int>(ph), Color{120, 130, 150, 255});
-                DrawText("VIEWMODEL TUNER", static_cast<int>(px + 14), static_cast<int>(py + 10), 22,
-                         Color{240, 200, 90, 255});
-                const char *wnames[5] = {"M4", "PISTOL", "KNIFE", "SNIPER", "GRENADE"};
-                for (int i = 0; i < 5; i++) {
-                    float bx = px + 12.0f + i * 63.0f;
-                    bool active = static_cast<int>(vmTunerWeapon) == i;
-                    DrawRectangle(static_cast<int>(bx), static_cast<int>(py + 42), 58, 24,
-                                  active ? Color{205, 155, 65, 240} : Color{34, 40, 52, 230});
-                    int tw = MeasureText(wnames[i], 13);
-                    DrawText(wnames[i], static_cast<int>(bx + (58 - tw) * 0.5f),
-                             static_cast<int>(py + 47), 13,
-                             active ? Color{25, 20, 10, 255} : Color{200, 210, 225, 255});
+                auto tunerWindow = [&](const char *title, TunerWin &win, float bodyH) -> float {
+                    const float th = 30.0f;
                     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
-                        CheckCollisionPointRec(mp, {bx, py + 42, 58, 24})) {
-                        vmTunerWeapon = static_cast<WeaponId>(i);
-                        FbxViewmodel &tvm = viewmodels[static_cast<size_t>(i)];
-                        if (tvm.ready) tvm.player.TriggerEquip(tvm.model);
+                        CheckCollisionPointRec(mp, {win.x, win.y, win.w - 34.0f, th})) {
+                        win.dragging = true;
+                        win.dragDX = mp.x - win.x;
+                        win.dragDY = mp.y - win.y;
                     }
-                }
+                    if (win.dragging) {
+                        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                            win.x = std::max(0.0f, std::min(sw - win.w, mp.x - win.dragDX));
+                            win.y = std::max(0.0f, std::min(sh - th, mp.y - win.dragDY));
+                        } else {
+                            win.dragging = false;
+                        }
+                    }
+                    float h = win.folded ? th : th + bodyH;
+                    DrawRectangle(static_cast<int>(win.x), static_cast<int>(win.y),
+                                  static_cast<int>(win.w), static_cast<int>(h),
+                                  Color{12, 14, 18, 232});
+                    DrawRectangle(static_cast<int>(win.x), static_cast<int>(win.y),
+                                  static_cast<int>(win.w), static_cast<int>(th),
+                                  Color{34, 40, 54, 245});
+                    DrawRectangleLines(static_cast<int>(win.x), static_cast<int>(win.y),
+                                       static_cast<int>(win.w), static_cast<int>(h),
+                                       Color{120, 130, 150, 255});
+                    DrawText(title, static_cast<int>(win.x + 10), static_cast<int>(win.y + 7), 17,
+                             Color{240, 200, 90, 255});
+                    float fb = win.x + win.w - 28.0f;
+                    bool hov = CheckCollisionPointRec(mp, {fb, win.y + 4, 22, 22});
+                    DrawRectangle(static_cast<int>(fb), static_cast<int>(win.y + 4), 22, 22,
+                                  hov ? Color{90, 110, 140, 255} : Color{48, 56, 72, 255});
+                    DrawText(win.folded ? "+" : "-", static_cast<int>(fb + 7),
+                             static_cast<int>(win.y + 5), 18, Color{235, 240, 248, 255});
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) win.folded = !win.folded;
+                    return win.folded ? -1.0f : win.y + th;
+                };
+
+                const size_t ti = static_cast<size_t>(vmTunerWeapon);
+                // ---- Placement window ----
                 {
-                    FbxViewmodel &tvm = viewmodels[ti];
-                    std::string st = tvm.ready ? ("FBX: " + tvm.path) : "box preview (no FBX loaded)";
-                    while (!st.empty() && MeasureText(st.c_str(), 13) > static_cast<int>(pw) - 24)
-                        st.pop_back();
-                    DrawText(st.c_str(), static_cast<int>(px + 12), static_cast<int>(py + 74), 13,
-                             tvm.ready ? Color{150, 220, 160, 255} : Color{245, 190, 110, 255});
-                }
-                auto tunerSlider = [&](const char *label, float &v, float lo, float hi, float y,
-                                       const char *fmt) {
-                    DrawText(label, static_cast<int>(px + 12), static_cast<int>(y), 15,
-                             Color{230, 236, 245, 255});
-                    const float sx = px + 12.0f, swd = pw - 116.0f, sy = y + 19.0f;
-                    DrawRectangle(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(swd), 12,
-                                  Color{40, 44, 54, 255});
-                    float f = (v - lo) / (hi - lo);
-                    DrawRectangle(static_cast<int>(sx), static_cast<int>(sy),
-                                  static_cast<int>(swd * f), 12, Color{205, 155, 65, 255});
-                    if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
-                        CheckCollisionPointRec(mp, {sx, sy - 3, swd, 18})) {
-                        float nf = (mp.x - sx) / swd;
-                        v = lo + std::max(0.0f, std::min(1.0f, nf)) * (hi - lo);
-                        settings.Save();
+                    float bodyTop = tunerWindow("VIEWMODEL TUNING", tunerWinPos, kTunerBodyH);
+                    if (bodyTop >= 0) {
+                        const float px = tunerWinPos.x, pw = tunerWinPos.w;
+                        const char *wnames[5] = {"M4", "PISTOL", "KNIFE", "SNIPER", "GRENADE"};
+                        for (int i = 0; i < 5; i++) {
+                            float bx = px + 12.0f + i * 63.0f;
+                            bool active = static_cast<int>(vmTunerWeapon) == i;
+                            DrawRectangle(static_cast<int>(bx), static_cast<int>(bodyTop + 12), 58, 24,
+                                          active ? Color{205, 155, 65, 240} : Color{34, 40, 52, 230});
+                            int tw = MeasureText(wnames[i], 13);
+                            DrawText(wnames[i], static_cast<int>(bx + (58 - tw) * 0.5f),
+                                     static_cast<int>(bodyTop + 17), 13,
+                                     active ? Color{25, 20, 10, 255} : Color{200, 210, 225, 255});
+                            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+                                CheckCollisionPointRec(mp, {bx, bodyTop + 12, 58, 24})) {
+                                vmTunerWeapon = static_cast<WeaponId>(i);
+                                FbxViewmodel &tvm = viewmodels[static_cast<size_t>(i)];
+                                if (tvm.ready) tvm.player.TriggerEquip(tvm.model);
+                            }
+                        }
+                        {
+                            FbxViewmodel &tvm = viewmodels[ti];
+                            std::string st = tvm.ready ? ("FBX: " + tvm.path)
+                                                       : "box preview (no FBX loaded)";
+                            while (!st.empty() &&
+                                   MeasureText(st.c_str(), 13) > static_cast<int>(pw) - 24)
+                                st.pop_back();
+                            DrawText(st.c_str(), static_cast<int>(px + 12),
+                                     static_cast<int>(bodyTop + 44), 13,
+                                     tvm.ready ? Color{150, 220, 160, 255}
+                                               : Color{245, 190, 110, 255});
+                        }
+                        auto tunerSlider = [&](const char *label, float &v, float lo, float hi, float y,
+                                               const char *fmt) {
+                            DrawText(label, static_cast<int>(px + 12), static_cast<int>(y), 15,
+                                     Color{230, 236, 245, 255});
+                            const float sx = px + 12.0f, swd = pw - 116.0f, sy = y + 19.0f;
+                            DrawRectangle(static_cast<int>(sx), static_cast<int>(sy),
+                                          static_cast<int>(swd), 12, Color{40, 44, 54, 255});
+                            float f = (v - lo) / (hi - lo);
+                            DrawRectangle(static_cast<int>(sx), static_cast<int>(sy),
+                                          static_cast<int>(swd * f), 12, Color{205, 155, 65, 255});
+                            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
+                                CheckCollisionPointRec(mp, {sx, sy - 3, swd, 18})) {
+                                float nf = (mp.x - sx) / swd;
+                                v = lo + std::max(0.0f, std::min(1.0f, nf)) * (hi - lo);
+                                settings.Save();
+                            }
+                            char buf[48];
+                            std::snprintf(buf, sizeof(buf), fmt, v);
+                            DrawText(buf, static_cast<int>(sx + swd + 8), static_cast<int>(y + 1), 15,
+                                     Color{200, 210, 225, 255});
+                        };
+                        const float sy0 = bodyTop + 66.0f;
+                        tunerSlider("Offset X (right)", settings.vmOffX[ti], -2.0f, 2.0f, sy0, "%.2f");
+                        tunerSlider("Offset Y (up)", settings.vmOffY[ti], -2.0f, 2.0f, sy0 + 48, "%.2f");
+                        tunerSlider("Offset Z (forward)", settings.vmOffZ[ti], -2.0f, 2.0f, sy0 + 96, "%.2f");
+                        tunerSlider("Yaw deg", settings.vmYaw[ti], -360.0f, 360.0f, sy0 + 144, "%.0f");
+                        tunerSlider("Pitch deg", settings.vmPitch[ti], -360.0f, 360.0f, sy0 + 192, "%.0f");
+                        tunerSlider("Roll deg", settings.vmRoll[ti], -360.0f, 360.0f, sy0 + 240, "%.0f");
+                        tunerSlider("Scale", settings.vmScale[ti], 0.05f, 5.0f, sy0 + 288, "%.2f");
+                        auto panelButton = [&](const char *label, float bx, float by, float bw2) -> bool {
+                            bool hov = CheckCollisionPointRec(mp, {bx, by, bw2, 30});
+                            DrawRectangle(static_cast<int>(bx), static_cast<int>(by),
+                                          static_cast<int>(bw2), 30,
+                                          hov ? Color{70, 60, 35, 255} : Color{34, 40, 52, 255});
+                            int tw = MeasureText(label, 15);
+                            DrawText(label, static_cast<int>(bx + (bw2 - tw) * 0.5f),
+                                     static_cast<int>(by + 7), 15, Color{235, 240, 248, 255});
+                            return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+                        };
+                        const float btnY = bodyTop + kTunerBodyH - 46.0f;
+                        if (panelButton("Reset weapon", px + 12, btnY, 120)) {
+                            settings.vmOffX[ti] = settings.vmOffY[ti] = settings.vmOffZ[ti] = 0.0f;
+                            settings.vmYaw[ti] = settings.vmPitch[ti] = settings.vmRoll[ti] = 0.0f;
+                            settings.vmScale[ti] = 1.0f;
+                            settings.Save();
+                        }
+                        if (panelButton("Reset all", px + 142, btnY, 100)) {
+                            for (int i = 0; i < 5; i++) {
+                                settings.vmOffX[i] = settings.vmOffY[i] = settings.vmOffZ[i] = 0.0f;
+                                settings.vmYaw[i] = settings.vmPitch[i] = settings.vmRoll[i] = 0.0f;
+                                settings.vmScale[i] = 1.0f;
+                            }
+                            settings.Save();
+                        }
+                        if (panelButton("Done", px + pw - 78, btnY, 66)) CloseVmTuner();
                     }
-                    char buf[48];
-                    std::snprintf(buf, sizeof(buf), fmt, v);
-                    DrawText(buf, static_cast<int>(sx + swd + 8), static_cast<int>(y + 1), 15,
-                             Color{200, 210, 225, 255});
-                };
-                const float sy0 = py + 96.0f;
-                tunerSlider("Offset X (right)", settings.vmOffX[ti], -2.0f, 2.0f, sy0, "%.2f");
-                tunerSlider("Offset Y (up)", settings.vmOffY[ti], -2.0f, 2.0f, sy0 + 48, "%.2f");
-                tunerSlider("Offset Z (forward)", settings.vmOffZ[ti], -2.0f, 2.0f, sy0 + 96, "%.2f");
-                tunerSlider("Yaw deg", settings.vmYaw[ti], -360.0f, 360.0f, sy0 + 144, "%.0f");
-                tunerSlider("Pitch deg", settings.vmPitch[ti], -360.0f, 360.0f, sy0 + 192, "%.0f");
-                tunerSlider("Roll deg", settings.vmRoll[ti], -360.0f, 360.0f, sy0 + 240, "%.0f");
-                tunerSlider("Scale", settings.vmScale[ti], 0.05f, 5.0f, sy0 + 288, "%.2f");
-                auto panelButton = [&](const char *label, float bx, float by, float bw2) -> bool {
-                    bool hov = CheckCollisionPointRec(mp, {bx, by, bw2, 30});
-                    DrawRectangle(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw2), 30,
-                                  hov ? Color{70, 60, 35, 255} : Color{34, 40, 52, 255});
-                    int tw = MeasureText(label, 15);
-                    DrawText(label, static_cast<int>(bx + (bw2 - tw) * 0.5f),
-                             static_cast<int>(by + 7), 15, Color{235, 240, 248, 255});
-                    return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-                };
-                if (panelButton("Reset weapon", px + 12, py + ph - 46, 120)) {
-                    settings.vmOffX[ti] = settings.vmOffY[ti] = settings.vmOffZ[ti] = 0.0f;
-                    settings.vmYaw[ti] = settings.vmPitch[ti] = settings.vmRoll[ti] = 0.0f;
-                    settings.vmScale[ti] = 1.0f;
-                    settings.Save();
                 }
-                if (panelButton("Reset all", px + 142, py + ph - 46, 100)) {
-                    for (int i = 0; i < 5; i++) {
-                        settings.vmOffX[i] = settings.vmOffY[i] = settings.vmOffZ[i] = 0.0f;
-                        settings.vmYaw[i] = settings.vmPitch[i] = settings.vmRoll[i] = 0.0f;
-                        settings.vmScale[i] = 1.0f;
+                // ---- Animation mapping window ----
+                {
+                    float bodyTop = tunerWindow("ANIMATIONS", tunerAnimWin, kTunerAnimBodyH);
+                    if (bodyTop >= 0) {
+                        FbxViewmodel &tvm = viewmodels[ti];
+                        const float wx = tunerAnimWin.x, ww = tunerAnimWin.w;
+                        DrawText(tvm.ready ? "< > cycles stacks (first position = auto-detect)."
+                                           : "No FBX loaded for this weapon.",
+                                 static_cast<int>(wx + 10), static_cast<int>(bodyTop + 8), 13,
+                                 Color{170, 180, 200, 255});
+                        auto cycleAnim = [&](int a, int dir) {
+                            if (!tvm.ready) return;
+                            const int n = static_cast<int>(tvm.model.animations.size());
+                            if (n == 0) return;
+                            int cur = settings.vmAnim[ti][a].empty()
+                                          ? -1
+                                          : FbxFindAnimationByName(tvm.model, settings.vmAnim[ti][a]);
+                            int total = n + 1; // auto + every stack
+                            int pos = cur + 1;
+                            pos = ((pos + dir) % total + total) % total;
+                            int nxt = pos - 1;
+                            settings.vmAnim[ti][a] =
+                                nxt >= 0 ? tvm.model.animations[static_cast<size_t>(nxt)].name : "";
+                            settings.Save();
+                            ApplyVmAnimOverrides(vmTunerWeapon);
+                            if (a == 0) tvm.player.PlayIdle(tvm.model);
+                        };
+                        for (int a = 0; a < 12; a++) {
+                            float ry = bodyTop + 30.0f + a * 25.5f;
+                            DrawText(kVmAnimActions[a].label, static_cast<int>(wx + 10),
+                                     static_cast<int>(ry + 3), 14, Color{230, 236, 245, 255});
+                            std::string shown;
+                            Color scol;
+                            if (!tvm.ready) {
+                                shown = "(no FBX)";
+                                scol = Color{245, 190, 110, 255};
+                            } else if (!settings.vmAnim[ti][a].empty()) {
+                                shown = settings.vmAnim[ti][a];
+                                scol = Color{150, 220, 160, 255};
+                            } else {
+                                int cur = tvm.player.AnimFor(kVmAnimActions[a].kind);
+                                shown = cur >= 0
+                                            ? ("auto: " + tvm.model.animations[static_cast<size_t>(cur)].name)
+                                            : "(none)";
+                                scol = Color{160, 170, 185, 255};
+                            }
+                            const float maxW = ww - 196.0f;
+                            while (!shown.empty() && MeasureText(shown.c_str(), 13) > static_cast<int>(maxW))
+                                shown.pop_back();
+                            DrawText(shown.c_str(), static_cast<int>(wx + 122),
+                                     static_cast<int>(ry + 3), 13, scol);
+                            const char *glyphs[2] = {"<", ">"};
+                            for (int b = 0; b < 2; b++) {
+                                float bx = wx + ww - 62.0f + b * 30.0f;
+                                bool hov = CheckCollisionPointRec(mp, {bx, ry, 26, 20});
+                                DrawRectangle(static_cast<int>(bx), static_cast<int>(ry), 26, 20,
+                                              hov ? Color{70, 60, 35, 255} : Color{34, 40, 52, 255});
+                                DrawText(glyphs[b], static_cast<int>(bx + 9), static_cast<int>(ry + 2), 15,
+                                         Color{235, 240, 248, 255});
+                                if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+                                    cycleAnim(a, b == 0 ? -1 : 1);
+                            }
+                        }
                     }
-                    settings.Save();
                 }
-                if (panelButton("Done", px + pw - 78, py + ph - 46, 66)) CloseVmTuner();
-                DrawText("Drag: orbit   Wheel: zoom   1-5/Tab: weapon",
+                DrawText("Drag weapon: orbit   Wheel: pull preview   1-5/Tab: weapon",
                          18, static_cast<int>(sh - 118), 15, Color{220, 228, 240, 230});
                 DrawText("Arrows/WASD: offset   R/F: pitch   T/G: yaw   Z/X: roll   +/-: scale (Shift = fast)",
                          18, static_cast<int>(sh - 96), 15, Color{220, 228, 240, 230});
-                DrawText("Esc or Done: save + close",
+                DrawText("Drag window titles to move them, -/+ folds   Esc or Done: save + close",
                          18, static_cast<int>(sh - 74), 15, Color{220, 228, 240, 230});
             }
 

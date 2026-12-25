@@ -91,6 +91,42 @@ void FbxAnimPlayer::PlayOnce(const FbxModel &model, int animIndex) {
     poseDirty = true;
 }
 
+void FbxAnimPlayer::SetAnim(FbxAnimKind kind, int animIndex) {
+    switch (kind) {
+    case FbxAnimKind::Idle: idleAnim = animIndex; break;
+    case FbxAnimKind::Shoot: shootAnim = animIndex; break;
+    case FbxAnimKind::Ads: adsAnim = animIndex; break;
+    case FbxAnimKind::AdsShoot: adsShootAnim = animIndex; break;
+    case FbxAnimKind::Reload: reloadAnim = animIndex; break;
+    case FbxAnimKind::Equip: equipAnim = animIndex; break;
+    case FbxAnimKind::Holster: holsterAnim = animIndex; break;
+    case FbxAnimKind::Swing: swingAnim = animIndex; break;
+    case FbxAnimKind::Throw: throwAnim = animIndex; break;
+    case FbxAnimKind::Walk: walkAnim = animIndex; break;
+    case FbxAnimKind::Run: runAnim = animIndex; break;
+    case FbxAnimKind::Jump: jumpAnim = animIndex; break;
+    default: break;
+    }
+}
+
+int FbxAnimPlayer::AnimFor(FbxAnimKind kind) const {
+    switch (kind) {
+    case FbxAnimKind::Idle: return idleAnim;
+    case FbxAnimKind::Shoot: return shootAnim;
+    case FbxAnimKind::Ads: return adsAnim;
+    case FbxAnimKind::AdsShoot: return adsShootAnim;
+    case FbxAnimKind::Reload: return reloadAnim;
+    case FbxAnimKind::Equip: return equipAnim;
+    case FbxAnimKind::Holster: return holsterAnim;
+    case FbxAnimKind::Swing: return swingAnim;
+    case FbxAnimKind::Throw: return throwAnim;
+    case FbxAnimKind::Walk: return walkAnim;
+    case FbxAnimKind::Run: return runAnim;
+    case FbxAnimKind::Jump: return jumpAnim;
+    default: return -1;
+    }
+}
+
 void FbxAnimPlayer::TriggerShoot(const FbxModel &model, bool melee, bool ads) {
     int idx = -1;
     if (melee) idx = swingAnim >= 0 ? swingAnim : shootAnim;

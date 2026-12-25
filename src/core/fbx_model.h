@@ -139,5 +139,8 @@ void FbxSkinPart(const FbxModel &model, const FbxPart &part,
 
 // First animation whose ClassifyFbxAnim() == kind, or -1.
 int FbxFindAnimation(const FbxModel &model, FbxAnimKind kind);
+// Find a stack by (case-insensitive) exact name; falls back to a unique
+// substring match. Returns -1 when nothing (or several stacks) match.
+int FbxFindAnimationByName(const FbxModel &model, const std::string &name);
 
 } // namespace rc

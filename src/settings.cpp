@@ -53,6 +53,20 @@ bool Settings::Load(const std::string &path) {
             else if (key == "vm_pitch") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmPitch[i] = v; }
             else if (key == "vm_roll") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmRoll[i] = v; }
             else if (key == "vm_scale") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmScale[i] = v; }
+            else if (key.rfind("vm_anim_", 0) == 0) {
+                static const char *kW[5] = {"m4", "pistol", "knife", "sniper", "grenade"};
+                static const char *kA[12] = {"idle", "shoot", "ads", "adsfire", "reload",
+                                             "equip", "holster", "melee", "throw",
+                                             "walk", "run", "jump"};
+                for (int wi = 0; wi < 5; wi++) {
+                    std::string p = std::string("vm_anim_") + kW[wi] + "_";
+                    if (key.rfind(p, 0) == 0) {
+                        std::string act = key.substr(p.size());
+                        for (int ai = 0; ai < 12; ai++)
+                            if (act == kA[ai]) vmAnim[wi][ai] = val;
+                    }
+                }
+            }
             else if (key.rfind("vm_", 0) == 0) {
                 static const char *kNames[5] = {"m4", "pistol", "knife", "sniper", "grenade"};
                 for (int i = 0; i < 5; i++) {
@@ -135,6 +149,13 @@ bool Settings::Save(const std::string &path) const {
             out << p << "roll=" << vmRoll[i] << "\n";
             out << p << "scale=" << vmScale[i] << "\n";
         }
+        static const char *kA[12] = {"idle", "shoot", "ads", "adsfire", "reload",
+                                     "equip", "holster", "melee", "throw",
+                                     "walk", "run", "jump"};
+        for (int wi = 0; wi < 5; wi++)
+            for (int ai = 0; ai < 12; ai++)
+                if (!vmAnim[wi][ai].empty())
+                    out << "vm_anim_" << kNames[wi] << "_" << kA[ai] << "=" << vmAnim[wi][ai] << "\n";
     }
     out << "show_minimap=" << (showMinimap ? 1 : 0) << "\n";
     out << "realistic_graphics=" << (realisticGraphics ? 1 : 0) << "\n";

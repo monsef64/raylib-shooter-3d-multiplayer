@@ -52,6 +52,9 @@ struct FbxAnimPlayer {
     void TriggerHolster(const FbxModel &model);
     void TriggerThrow(const FbxModel &model);
     void TriggerMelee(const FbxModel &model);
+    // Assign/read the stack used for an action (user override or auto-detect).
+    void SetAnim(FbxAnimKind kind, int animIndex);
+    int AnimFor(FbxAnimKind kind) const;
     // Advance the clock; a finished one-shot falls back to the loop layer
     // (idle/ads/walk/run/jump chosen from the wants* flags) or bind pose.
     void Update(const FbxModel &model, float dt);

@@ -43,6 +43,10 @@ struct Settings {
     float vmPitch[5] = {};
     float vmRoll[5] = {};
     float vmScale[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    // Per-weapon animation overrides (index [weapon][action], action order:
+    // idle, shoot, ads, adsfire, reload, equip, holster, melee, throw,
+    // walk, run, jump). Value = FBX stack name; empty = auto-detect by name.
+    std::string vmAnim[5][12];
 
     bool Load(const std::string &path = "save.cfg");
     bool Save(const std::string &path = "save.cfg") const;
