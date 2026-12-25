@@ -20,15 +20,39 @@ struct WeaponDef {
     float baseSpread;       // radians of random cone at standstill
     bool hitscan;
     float range;            // hitscan range / melee reach (metres)
+    // Realistic recoil: per-shot camera climb (pitch rad), a yaw drift
+    // pattern for the first shots of a burst (rad), random yaw jitter,
+    // spread bloom growth per shot and camera recovery rate (1/s).
+    float recoilPitch = 0.0f;
+    float recoilPattern[7] = {};
+    float recoilYawRand = 0.0f;
+    float bloomPerShot = 0.0f;
+    float bloomMax = 0.0f;
+    float recoilRecover = 6.0f;
 };
 
 inline constexpr WeaponDef kWeaponDefs[static_cast<size_t>(WeaponId::Count)] = {
     // name      interval  mag  reload  dmg  head  spread  hitscan  range
-    {"M4",     0.11f,    30,  1.3f,   25,  55,  0.006f, true,    200.0f},
-    {"PISTOL", 0.30f,    12,  1.0f,   34,  75,  0.004f, true,    200.0f},
+    {"M4",     0.11f,    30,  1.3f,   25,  55,  0.006f, true,    200.0f,
+     0.0055f, {0.0f, -0.0008f, 0.0012f, -0.0016f, 0.0020f, -0.0024f, 0.0028f}, 0.0012f, 0.0035f, 0.018f, 6.0f},
+    {"PISTOL", 0.30f,    12,  1.0f,   34,  75,  0.004f, true,    200.0f,
+     0.010f,  {0.0f, -0.0010f, 0.0010f, -0.0010f, 0.0010f, 0.0f, 0.0f}, 0.0015f, 0.004f, 0.012f, 9.0f},
     {"KATANA", 0.45f,     0,  0.0f,   55,  55,  0.0f,    false,   2.4f},
     {"RPG",    0.90f,     1,  2.2f,    0,   0,  0.0f,    false,   200.0f},
 };
+
+struct RecoilImpulse {
+    float pitch = 0.0f; // camera climb, radians (positive = muzzle rises)
+    float yaw = 0.0f;   // camera drift, radians (positive = right)
+};
+
+// Per-shot recoil for a burst: strong pattern climb for the first rounds,
+// then it settles to a sustained (reduced) climb. `randYaw` is -1..1.
+inline RecoilImpulse RecoilForShot(const WeaponDef &d, int burstShot, float randYaw) {
+    const int idx = burstShot < 7 ? burstShot : 6;
+    const float scale = burstShot < 4 ? 1.0f : 0.75f;
+    return {d.recoilPitch * scale, (d.recoilPattern[idx] + randYaw * d.recoilYawRand) * scale};
+}
 
 inline const WeaponDef &WeaponDefOf(WeaponId id) {
     return kWeaponDefs[static_cast<size_t>(id)];

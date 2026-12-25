@@ -8,6 +8,7 @@
 
 #include "ui.h"
 
+#include "../core/bot_skill.h"
 #include "../core/map.h"
 #include "../core/protocol.h"
 
@@ -77,6 +78,113 @@ bool DrawCommonSettings(float x, float y, float w, Settings &settings) {
     DrawText("Textures, sky, fog and softer shadows (takes effect instantly)", static_cast<int>(x),
              static_cast<int>(y + 198), 14, Color{150, 160, 178, 255});
 
+    bool lsBefore = settings.lightShafts;
+    GuiCheckBox({x, y + 220, 20, 20}, "Light shafts", &settings.lightShafts);
+    if (settings.lightShafts != lsBefore) changed = true;
+
+    return changed;
+}
+
+const char *KeyNameOf(int key) {
+    switch (key) {
+        case KEY_SPACE: return "SPACE";
+        case KEY_LEFT_CONTROL: return "L-CTRL";
+        case KEY_RIGHT_CONTROL: return "R-CTRL";
+        case KEY_LEFT_SHIFT: return "L-SHIFT";
+        case KEY_RIGHT_SHIFT: return "R-SHIFT";
+        case KEY_LEFT_ALT: return "L-ALT";
+        case KEY_RIGHT_ALT: return "R-ALT";
+        case KEY_ENTER: return "ENTER";
+        case KEY_TAB: return "TAB";
+        case KEY_CAPS_LOCK: return "CAPS";
+        case KEY_UP: return "UP";
+        case KEY_DOWN: return "DOWN";
+        case KEY_LEFT: return "LEFT";
+        case KEY_RIGHT: return "RIGHT";
+        case KEY_HOME: return "HOME";
+        case KEY_END: return "END";
+        case KEY_PAGE_UP: return "PGUP";
+        case KEY_PAGE_DOWN: return "PGDN";
+        case KEY_INSERT: return "INS";
+        case KEY_DELETE: return "DEL";
+        case KEY_BACKSPACE: return "BACKSPACE";
+        case KEY_F1: return "F1";
+        case KEY_F2: return "F2";
+        case KEY_F3: return "F3";
+        case KEY_F4: return "F4";
+        case KEY_F5: return "F5";
+        case KEY_F6: return "F6";
+        case KEY_F7: return "F7";
+        case KEY_F8: return "F8";
+        case KEY_F9: return "F9";
+        case KEY_F10: return "F10";
+        case KEY_F11: return "F11";
+        case KEY_F12: return "F12";
+        default:
+            if (key >= KEY_A && key <= KEY_Z) {
+                static char letter[2] = {0, 0};
+                letter[0] = static_cast<char>(key); // 'A'..'Z' == 65..90
+                return letter;
+            }
+            if (key >= KEY_ZERO && key <= KEY_NINE) {
+                static char digit[2] = {0, 0};
+                digit[0] = static_cast<char>(key);
+                return digit;
+            }
+            return "KEY";
+    }
+}
+
+// Remappable controls: two-column grid of label + "click then press a key"
+// buttons. Returns true when any binding changed.
+bool DrawKeybinds(float x, float y, float w, Settings &settings) {
+    static int *captureTarget = nullptr;
+    bool changed = false;
+    struct Row { const char *label; int *key; int def; };
+    Row rows[7] = {
+        {"Jump", &settings.jumpKey, 32},
+        {"Crouch", &settings.crouchKey, 341},
+        {"Sprint", &settings.sprintKey, 340},
+        {"Reload", &settings.reloadKey, 82},
+        {"Peek left", &settings.leanLeftKey, 81},
+        {"Peek right", &settings.leanRightKey, 69},
+        {"Drive / use", &settings.interactKey, 70},
+    };
+    if (captureTarget) {
+        int pressed = GetKeyPressed();
+        if (pressed != 0) {
+            if (pressed != KEY_ESCAPE) {
+                *captureTarget = pressed;
+                changed = true;
+            }
+            captureTarget = nullptr;
+        }
+    }
+    const float colW = w * 0.5f;
+    for (int i = 0; i < 7; i++) {
+        float cx = x + (i % 2 == 0 ? 0.0f : colW);
+        float cy = y + (i / 2) * 28.0f;
+        GuiLabel({cx, cy + 2, colW - 118.0f, 22}, rows[static_cast<size_t>(i)].label);
+        char buf[40];
+        if (captureTarget == rows[static_cast<size_t>(i)].key)
+            std::snprintf(buf, sizeof(buf), "press a key...");
+        else if (*rows[static_cast<size_t>(i)].key == 0)
+            std::snprintf(buf, sizeof(buf), "(none)");
+        else
+            std::snprintf(buf, sizeof(buf), "%s", KeyNameOf(*rows[static_cast<size_t>(i)].key));
+        if (GuiButton({cx + colW - 112.0f, cy, 108, 24}, buf)) {
+            captureTarget = (captureTarget == rows[static_cast<size_t>(i)].key)
+                                ? nullptr : rows[static_cast<size_t>(i)].key;
+        }
+    }
+    float ry = y + 4 * 28.0f;
+    if (GuiButton({x, ry, 150, 24}, "Reset keys")) {
+        for (auto &r : rows)
+            if (*r.key != r.def) { *r.key = r.def; changed = true; }
+        captureTarget = nullptr;
+    }
+    DrawText("Movement stays on WASD / arrows.", static_cast<int>(x + 162), static_cast<int>(ry + 4), 14,
+             Color{150, 160, 178, 255});
     return changed;
 }
 
@@ -126,12 +234,21 @@ bool DrawTextField(MenuState &state, Rectangle bounds, char *text, int textSize,
 
 MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &settings) {
     MenuActions actions;
-    // Map select button: toggles BLOCKYARD arena <-> ERANGEL island. The host
+    // Map select button: toggles BLOCKYARD arena <-> CITY ocean world. The host
     // advertises the chosen map and clients load the same world (Welcome pkt).
+    auto drawSkillToggle = [&](float bx, float by, float bw) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "Bot skill: %s [click to cycle]",
+                      BotSkillPresetOf(settings.botSkill).name);
+        if (GuiButton({bx, by, bw, 36}, buf)) {
+            settings.botSkill = (settings.botSkill + 1) % kBotSkillCount;
+            actions.settingsChanged = true;
+        }
+    };
     auto drawMapToggle = [&](float bx, float by, float bw) {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "Map: %s [%s]",
-                      settings.mapId == 1 ? "ERANGEL island (1024m)" : "BLOCKYARD arena (64m)",
+                      settings.mapId == 1 ? "CITY ocean world (4km)" : "BLOCKYARD arena (64m)",
                       "click to switch");
         if (GuiButton({bx, by, bw, 36}, buf)) {
             settings.mapId = settings.mapId == 0 ? 1 : 0;
@@ -177,7 +294,7 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
                       Color{150, 200, 150, 255});
         if (panel.x + panel.width + 330 < sw) DrawControlsHint(panel.x + panel.width + 16, panel.y + 60);
     } else if (state.screen == MenuScreen::Host) {
-        Rectangle panel = CenteredPanel(kPanelW, 452);
+        Rectangle panel = CenteredPanel(kPanelW, 518);
         GuiPanel(panel, "HOST A GAME");
         float x = panel.x + 28;
         float w = panel.width - 56;
@@ -189,10 +306,13 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
         y += 70;
         GuiLabel({x, y, w, 24}, "Map for this game (advertised to joiners)");
         drawMapToggle(x, y + 24, w);
-        y += 76;
-        GuiLabel({x, y, w, 24}, "Bots (click box, type 0-1024, or console: addbot 1024)");
+        y += 70;
+        GuiLabel({x, y, w, 24}, "Bot skill (applies to bots in games you host)");
+        drawSkillToggle(x, y + 24, w);
+        y += 70;
+        GuiLabel({x, y, w, 24}, "Bots (click box, type 0-100000, or console: addbot 1000)");
         // Numeric textbox (replaces the old spinner): digits-only, parsed live
-        // while editing and clamped to 0..1024; normalised when focus leaves.
+        // while editing and clamped to 0..100000; normalised when focus leaves.
         bool botsEditing = DrawTextField(state, {x, y + 26, w, 36}, state.botsText,
                                          sizeof(state.botsText), FIELD_BOTS);
         if (botsEditing) {
@@ -206,7 +326,7 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
                 state.botsText[sizeof(state.botsText) - 1] = '\0';
             }
             if (di > 0) {
-                int v = std::max(0, std::min(1024, std::atoi(digits)));
+                int v = std::max(0, std::min(100000, std::atoi(digits)));
                 if (v != state.bots) {
                     state.bots = v;
                     settings.bots = v;
@@ -303,23 +423,25 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
             GuiLabel({x, y, w, 24}, "Servers are discovered through Steam lobbies (AppID 480).");
         }
     } else if (state.screen == MenuScreen::Settings) {
-        Rectangle panel = CenteredPanel(kPanelW, 504);
+        Rectangle panel = CenteredPanel(kPanelW, 612);
         GuiPanel(panel, "SETTINGS");
         float x = panel.x + 28;
         float w = panel.width - 56;
         float y = panel.y + 52;
         if (DrawCommonSettings(x, y, w, settings)) actions.settingsChanged = true;
-        GuiLabel({x, y + 222, w, 24}, "Map for games you host / play offline");
-        drawMapToggle(x, y + 246, w);
+        GuiLabel({x, y + 258, w, 24}, "Map for games you host / play offline");
+        drawMapToggle(x, y + 282, w);
         // Player name override (used instead of Steam persona when set).
-        GuiLabel({x, y + 292, w, 24}, "Player name (blank = Steam persona)");
+        GuiLabel({x, y + 330, w, 24}, "Player name (blank = Steam persona)");
         static char nameBuf[48] = {};
         static bool nameInit = false;
         if (!nameInit) {
             std::strncpy(nameBuf, settings.playerName.c_str(), sizeof(nameBuf) - 1);
             nameInit = true;
         }
-        DrawTextField(state, {x, y + 318, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
+        DrawTextField(state, {x, y + 356, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
+        GuiLabel({x, y + 402, w, 24}, "Controls (click a key, then press a key; Esc cancels)");
+        if (DrawKeybinds(x, y + 428, w, settings)) actions.settingsChanged = true;
         if (std::strcmp(nameBuf, settings.playerName.c_str()) != 0) {
             settings.playerName = nameBuf;
             actions.settingsChanged = true;

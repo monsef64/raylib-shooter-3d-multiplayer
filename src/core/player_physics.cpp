@@ -75,8 +75,34 @@ bool TryStepUp(const GameMap &map, PlayerBody &body, Vec3 &feet, float height) {
 } // namespace
 
 bool BodyCollides(const GameMap &map, const Vec3 &feet, float height) {
-    if (feet.y < 0.0f) return true;
+    if (feet.y < map.seaFloorY) return true;
     return CollidesAny(map, PlayerAabb(feet, height));
+}
+
+float MaxTopOverlapping(const GameMap &map, const Aabb &aabb) {
+    float best = -1e30f;
+    ForEachBoxNear(map, aabb, [&](int idx) {
+        const MapBox &box = map.boxes[static_cast<size_t>(idx)];
+        if (Overlaps(aabb, box.bounds) && box.bounds.max.y > best) best = box.bounds.max.y;
+        return false;
+    });
+    return best;
+}
+
+float GroundTopAt(const GameMap &map, float x, float z, float half, float refY) {
+    float best = map.seaFloorY;
+    const float maxTop = refY + kStepHeight;
+    Aabb probe{{x - half, refY - 1000.0f, z - half}, {x + half, refY + 1000.0f, z + half}};
+    ForEachBoxNear(map, probe, [&](int idx) {
+        const MapBox &box = map.boxes[static_cast<size_t>(idx)];
+        if (box.bounds.max.x <= probe.min.x || box.bounds.min.x >= probe.max.x ||
+            box.bounds.max.z <= probe.min.z || box.bounds.min.z >= probe.max.z)
+            return false;
+        float top = box.bounds.max.y;
+        if (top <= maxTop && top > best) best = top;
+        return false;
+    });
+    return best;
 }
 
 void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap &map) {
@@ -103,8 +129,9 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
         float lim = map.halfSize + 12.0f;
         body.pos.x = ClampF(body.pos.x, -lim, lim);
         body.pos.z = ClampF(body.pos.z, -lim, lim);
-        body.pos.y = ClampF(body.pos.y, -2.0f, 60.0f);
+        body.pos.y = ClampF(body.pos.y, map.seaFloorY - 1.0f, 60.0f);
         body.grounded = false;
+        body.swimming = false;
         body.crouch = input.crouch;
         float hs = std::sqrt(body.vel.x * body.vel.x + body.vel.z * body.vel.z);
         body.walkPhase += dt * hs * 1.6f;
@@ -113,6 +140,76 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
 
     body.crouch = input.crouch;
     const float height = body.Height();
+
+    // Ground support under the feet + ocean/swim state. On land maps
+    // (seaFloorY == 0) supportY never drops below 0, which reproduces the
+    // old global ground-plane behaviour exactly.
+    const float supportY = GroundTopAt(map, body.pos.x, body.pos.z, kPlayerHalf, body.pos.y);
+    const bool oceanMap = map.seaFloorY < kWaterLevel - 0.01f;
+    const bool inWater =
+        oceanMap && body.pos.y < kWaterLevel && supportY < kWaterLevel;
+    body.swimming = inWater;
+
+    if (inWater) {
+        // --- Swimming: draggy horizontal swim, buoyancy vertical -----------
+        // jump = swim up, crouch = dive; no input = gentle sink. The feet
+        // cap at treading height (head above water) unless standing on a
+        // submerged ledge (supportY higher). Shore climb-out lets swimmers
+        // haul onto banks whose tops are within reach of the surface.
+        Vec3 wish = input.wishDir;
+        wish.y = 0.0f;
+        float wl = Length(wish);
+        if (wl > 1.0f) wish = wish / wl;
+        const float swimSpeed =
+            kWalkSpeed * 0.62f * (input.speedMul > 1.05f ? 1.3f : 1.0f);
+        const float blendH = 1.0f - std::exp(-3.2f * dt);
+        body.vel.x = LerpF(body.vel.x, wish.x * swimSpeed, blendH);
+        body.vel.z = LerpF(body.vel.z, wish.z * swimSpeed, blendH);
+        const float targetY = input.jump ? 2.6f : (input.crouch ? -2.6f : -0.5f);
+        body.vel.y = LerpF(body.vel.y, targetY, 1.0f - std::exp(-5.0f * dt));
+        const float yCap = std::max(supportY, kWaterLevel - 1.05f);
+        body.pos.y = ClampF(body.pos.y + body.vel.y * dt, map.seaFloorY + 0.25f, yCap);
+        if (body.pos.y >= yCap - 0.001f && body.vel.y > 0.0f) body.vel.y = 0.0f;
+
+        auto swimMove = [&](float dx, float dz) {
+            Vec3 next = body.pos;
+            next.x += dx;
+            next.z += dz;
+            if (!CollidesAny(map, PlayerAabb(next, height))) {
+                body.pos.x = next.x;
+                body.pos.z = next.z;
+                return;
+            }
+            // Blocked: try climbing onto a shore/ledge top near the surface.
+            float climbTop = -1e30f;
+            Aabb test = PlayerAabb(next, height);
+            ForEachBoxNear(map, test, [&](int idx) {
+                const MapBox &box = map.boxes[static_cast<size_t>(idx)];
+                float top = box.bounds.max.y;
+                if (Overlaps(test, box.bounds) && top <= kWaterLevel + 0.8f && top > climbTop)
+                    climbTop = top;
+                return false;
+            });
+            if (climbTop > -1e29f && climbTop <= body.pos.y + 2.2f) {
+                Vec3 raised{next.x, climbTop, next.z};
+                body.pos.y = climbTop;
+                body.vel.y = 0.0f;
+                if (!CollidesAny(map, PlayerAabb(raised, height))) {
+                    body.pos.x = next.x;
+                    body.pos.z = next.z;
+                }
+            }
+        };
+        swimMove(body.vel.x * dt, 0.0f);
+        swimMove(0.0f, body.vel.z * dt);
+        body.grounded = false;
+        const float lim = map.halfSize - kPlayerHalf;
+        body.pos.x = ClampF(body.pos.x, -lim, lim);
+        body.pos.z = ClampF(body.pos.z, -lim, lim);
+        float hs = std::sqrt(body.vel.x * body.vel.x + body.vel.z * body.vel.z);
+        body.walkPhase += dt * hs * 1.1f;
+        return;
+    }
 
     // --- Horizontal velocity: Half-Life style ground friction + air accel ---
     // Grounded (and not jump-starting): friction-blend toward wish*speed.
@@ -162,8 +259,8 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
     {
         Vec3 next = body.pos;
         next.y += body.vel.y * dt;
-        if (next.y <= 0.0f) {
-            next.y = 0.0f;
+        if (body.vel.y <= 0.0f && next.y <= supportY) {
+            next.y = supportY;
             body.vel.y = 0.0f;
             body.grounded = true;
         } else if (CollidesAny(map, PlayerAabb(next, height))) {
@@ -205,7 +302,9 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
     // air-accel on), the next frame lands again -- the grounded flag flickers
     // every step and horizontal speed pulses: the "frictioning on ground" feel.
     if (!body.grounded && wasGrounded && body.vel.y <= 0.0f) {
-        float bestTop = (body.pos.y <= kStepHeight) ? 0.0f : -1.0f; // ground plane
+        float bestTop = (supportY >= body.pos.y - kStepHeight && supportY < body.pos.y)
+                            ? supportY
+                            : -1e30f; // support surface underfoot
         Aabb feetBox = PlayerAabb(body.pos, height);
         ForEachBoxNear(map, feetBox, [&](int idx) {
             const MapBox &box = map.boxes[static_cast<size_t>(idx)];
@@ -215,7 +314,7 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
                 bestTop = top;
             return false;
         });
-        if (bestTop >= 0.0f && bestTop < body.pos.y) {
+        if (bestTop > -1e29f && bestTop < body.pos.y) {
             body.pos.y = bestTop;
             body.vel.y = 0.0f;
             body.grounded = true;
@@ -255,8 +354,8 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
     const float lim = map.halfSize - kPlayerHalf;
     body.pos.x = ClampF(body.pos.x, -lim, lim);
     body.pos.z = ClampF(body.pos.z, -lim, lim);
-    if (body.pos.y < 0.0f) {
-        body.pos.y = 0.0f;
+    if (body.pos.y < map.seaFloorY) {
+        body.pos.y = map.seaFloorY;
         body.vel.y = 0.0f;
         body.grounded = true;
     }

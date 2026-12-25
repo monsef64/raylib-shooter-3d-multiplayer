@@ -9,6 +9,8 @@
 
 #include "../src/core/audio_synth.h"
 #include "../src/core/bot_vision.h"
+#include "../src/core/bot_skill.h"
+#include "../src/core/vehicles.h"
 #include "../src/core/weapons.h"
 #include "../src/core/map.h"
 #include "../src/core/player_physics.h"
@@ -80,35 +82,45 @@ static void TestArenaMap() {
         CHECK(!BodyCollides(arena, sp, kPlayerHeight));
     // MapId helpers + BuildMap dispatch.
     CHECK(MapNameOf(MapId::Arena) == std::string("BLOCKYARD"));
-    CHECK(MapNameOf(MapId::Erangel) == std::string("ERANGEL"));
-    CHECK(MapIdFromName("ERANGEL") == MapId::Erangel);
+    CHECK(MapNameOf(MapId::City) == std::string("CITY"));
+    CHECK(MapIdFromName("CITY") == MapId::City);
     CHECK(MapIdFromName("whatever") == MapId::Arena);
+    CHECK(MapIdFromName("ERANGEL") == MapId::City); // legacy pre-1.4 name
     CHECK_NEAR(BuildMap(MapId::Arena).halfSize, 32.0f, 0.001f);
-    CHECK_NEAR(BuildMap(MapId::Erangel).halfSize, 512.0f, 0.001f);
+    CHECK_NEAR(BuildMap(MapId::City).halfSize, 2048.0f, 0.001f);
 }
 
 static void TestMap() {
-    GameMap map = BuildErangelMap();
-    CHECK(map.boxes.size() >= 400);
-    CHECK(map.spawns.size() == 16);
-    CHECK(map.halfSize >= 256.0f);          // large island map
+    GameMap map = BuildCityMap();
+    CHECK(map.boxes.size() >= 2000);
+    CHECK(map.spawns.size() == 48);         // 16 central + 4 per satellite island
+    CHECK(map.vehicles.size() >= 20);       // parked vehicles on land
+    CHECK_NEAR(map.halfSize, 2048.0f, 0.001f); // 4km ocean world
+    CHECK_NEAR(map.seaFloorY, -4.0f, 0.001f);
     CHECK(!map.boxGrid.empty());            // spatial index built for physics
     for (const Vec3 &s : map.spawns) {
         CHECK(std::abs(s.x) < map.halfSize && std::abs(s.z) < map.halfSize);
         CHECK(!BodyCollides(map, s, kPlayerHeight));
     }
 
-    // Straight down hits the ground plane at y=0 (open ground, away from the platform).
+    // Straight down hits the central plateau top (a Terrain box at y=0).
     RayHit ground = RaycastMap(map, {20, 5, -24}, {0, -1, 0}, 100.0f);
     CHECK(ground.hit);
-    CHECK(ground.boxIndex == -1);
-    CHECK_NEAR(ground.t, 5.0f, 1e-4f);
+    CHECK(ground.boxIndex >= 0);
+    CHECK_NEAR(ground.point.y, 0.0f, 0.01f);
+    CHECK_NEAR(ground.t, 5.0f, 1e-3f);
 
-    // Northward ray from near the north edge hits the seawall (inner z=-511).
-    RayHit wall = RaycastMap(map, {0, 2, -480}, {0, 0, -1}, 100.0f);
+    // Straight down over the ocean hits the sea-floor plane (boxIndex -1).
+    RayHit sea = RaycastMap(map, {300, 3, 900}, {0, -1, 0}, 100.0f);
+    CHECK(sea.hit);
+    CHECK(sea.boxIndex == -1);
+    CHECK_NEAR(sea.point.y, -4.0f, 0.01f);
+
+    // Northward ray crosses islands/bridges and hits the boundary seawall.
+    RayHit wall = RaycastMap(map, {0, 2, -1900}, {0, 0, -1}, 300.0f);
     CHECK(wall.hit);
     CHECK(wall.boxIndex >= 0);
-    CHECK_NEAR(wall.point.z, -511.0f, 0.05f);
+    CHECK_NEAR(wall.point.z, -2047.0f, 0.05f);
 
     // Upward ray from the middle hits nothing.
     RayHit sky = RaycastMap(map, {0, 2, 0}, {0, 1, 0}, 50.0f);
@@ -121,7 +133,7 @@ static void TestMap() {
 }
 
 static void TestPhysics() {
-    GameMap map = BuildErangelMap();
+    GameMap map = BuildCityMap();
 
     // Gravity: dropped player lands and grounds.
     {
@@ -145,15 +157,24 @@ static void TestPhysics() {
         CHECK(b.grounded);
     }
 
-    // Perimeter wall blocks movement.
+    // Walking north off the central plateau crosses onto the bridge deck.
     {
         PlayerBody b;
-        b.pos = {0, 0, -505.0f};
+        b.pos = {0, 0, -500.0f};
         MoveInput in;
         in.wishDir = {0, 0, -1};
         StepSeconds(b, in, 2.0f, map);
-        CHECK(b.pos.z > -511.0f + kPlayerHalf - 0.05f);
-        CHECK(b.pos.z < -506.0f);
+        CHECK(b.pos.z < -505.0f);   // past the plateau edge, on the bridge
+        CHECK(b.grounded);
+    }
+    // The boundary seawall blocks movement (even while swimming).
+    {
+        PlayerBody b;
+        b.pos = {0, 0, -2040.0f};
+        MoveInput in;
+        in.wishDir = {0, 0, -1};
+        StepSeconds(b, in, 2.0f, map);
+        CHECK(b.pos.z > -2046.8f);
     }
 
     // Jump rises then lands.
@@ -195,7 +216,7 @@ static void TestPhysics() {
     }
 
     // BodyCollides detects a player sunk into the wall.
-    CHECK(BodyCollides(map, {0, 0, -512.0f}, kPlayerHeight));
+    CHECK(BodyCollides(map, {0, 0, -2048.0f}, kPlayerHeight));
     CHECK(!BodyCollides(map, {20, 0, -24}, kPlayerHeight));
 }
 
@@ -282,8 +303,33 @@ static void TestProtocol() {
         CHECK(ParseWeaponSync(MakeWeaponSync(8, 3, 2), ws));
         CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.rockets == 2);
         CHECK(!ParseRocketState(MakeExplosion({0, 0, 0}), rs));
-        CHECK(kProtocolVersion == 3);
-        CHECK(kMaxBots == 1024);
+        CHECK(kProtocolVersion == 4);
+        CHECK(kMaxBots == 100000);
+        {   // Input / vehicle packets round-trip (protocol v4).
+            auto inp = MakeInput(77, 1.25f, -0.5f, 0.3f, -0.9f, kInJump | kInSprint, -40, 100, -25);
+            NetInputMsg ni;
+            CHECK(ParseInput(inp, ni));
+            CHECK(ni.seq == 77);
+            CHECK_NEAR(ni.yaw, 1.25f, 1e-6f);
+            CHECK_NEAR(ni.wishZ, -0.9f, 1e-6f);
+            CHECK(ni.buttons == (kInJump | kInSprint));
+            CHECK(ni.lean == -40 && ni.vehThr == 100 && ni.vehSteer == -25);
+            auto vs = MakeVehicleSync(3, {10, 1, -20}, 0.75f, 12.5f, 42);
+            VehicleSyncMsg vm;
+            CHECK(ParseVehicleSync(vs, vm));
+            CHECK(vm.id == 3 && vm.driverId == 42);
+            CHECK_NEAR(vm.speed, 12.5f, 1e-6f);
+            CHECK_NEAR(vm.pos.z, -20.0f, 1e-6f);
+            auto va = MakeVehicleAction(1, 9);
+            VehicleActionMsg vam;
+            CHECK(ParseVehicleAction(va, vam));
+            CHECK(vam.action == 1 && vam.vehicleId == 9);
+            // PlayerState ackSeq round-trip.
+            auto ps = MakePlayerState(5, {1, 2, 3}, {0, 0, 0}, 0.1f, 0.2f, kStateAlive, 99);
+            PlayerStateMsg pm;
+            CHECK(ParsePlayerState(ps, pm));
+            CHECK(pm.ackSeq == 99);
+        }
         {   // Welcome carries id + map byte; older (short) packets still parse.
             auto w = MakeWelcome(42, 1);
             Reader r(w.data(), w.size());
@@ -385,8 +431,12 @@ static void TestSettings() {
     s.playerName = "tester";
     s.bots = 4;
     s.mapId = 1;
+    s.botSkill = 3;
     s.showMinimap = false;
     s.realisticGraphics = true;
+    s.lightShafts = false;
+    s.jumpKey = 44;    // ',' rebound
+    s.interactKey = 75; // 'K'
     CHECK(s.Save(path));
     Settings loaded;
     CHECK(loaded.Load(path));
@@ -396,25 +446,32 @@ static void TestSettings() {
     CHECK(loaded.bots == 4);
     CHECK(loaded.mapId == 1);
     CHECK(Settings().mapId == 0); // arena is the default map
+    CHECK(loaded.botSkill == 3);
+    CHECK(Settings().botSkill == 1); // Average by default
     CHECK(!loaded.showMinimap);
     CHECK(loaded.realisticGraphics);
     CHECK(!Settings().realisticGraphics); // off by default
+    CHECK(!loaded.lightShafts);
+    CHECK(Settings().lightShafts); // on by default
+    CHECK(loaded.jumpKey == 44 && loaded.interactKey == 75);
+    CHECK(Settings().jumpKey == 32); // SPACE by default
     std::remove(path);
 
     // Out-of-range values are clamped on load.
     {
         std::ofstream out("core_test_bad.cfg");
-        out << "volume=9\nbots=99999\nmouse_sens=-5\nmap=99\n";
+        out << "volume=9\nbots=9999999\nmouse_sens=-5\nmap=99\nkey_jump=99999\n";
     }
     Settings clamped;
     CHECK(clamped.Load("core_test_bad.cfg"));
-    CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots == 1024);
-    CHECK(clamped.mapId == 1); // out-of-range map clamped to Erangel
+    CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots == 100000);
+    CHECK(clamped.mapId == 1); // out-of-range map clamped to City
+    CHECK(clamped.jumpKey == 1024); // key codes clamped
     std::remove("core_test_bad.cfg");
 }
 
 static void TestBhop() {
-    GameMap map = BuildErangelMap();
+    GameMap map = BuildCityMap();
     const float dt = 1.0f / 60.0f;
 
     // Plain run (no jump) tops out at walk speed.
@@ -486,6 +543,30 @@ static void TestWeapons() {
     CHECK_NEAR(kRpgPickupPos.z, 0.0f, 1e-6f);
 }
 
+static void TestRecoilAndSkills() {
+    const WeaponDef &m4 = WeaponDefOf(WeaponId::M4);
+    CHECK(m4.recoilPitch > 0.0f);
+    CHECK(m4.bloomPerShot > 0.0f && m4.bloomMax > m4.bloomPerShot);
+    RecoilImpulse first = RecoilForShot(m4, 0, 0.0f);
+    CHECK_NEAR(first.pitch, m4.recoilPitch, 1e-6f);
+    CHECK_NEAR(first.yaw, m4.recoilPattern[0], 1e-6f);
+    RecoilImpulse later = RecoilForShot(m4, 12, 0.0f);
+    CHECK(later.pitch > 0.0f && later.pitch < first.pitch); // pattern settles
+    CHECK_NEAR(later.yaw, m4.recoilPattern[6] * 0.75f, 1e-6f);
+    RecoilImpulse jittery = RecoilForShot(m4, 3, 1.0f);
+    CHECK_NEAR(jittery.yaw - RecoilForShot(m4, 3, 0.0f).yaw, m4.recoilYawRand, 1e-6f);
+    CHECK(WeaponDefOf(WeaponId::Katana).recoilPitch == 0.0f);
+
+    // Skill presets get strictly harder.
+    CHECK(BotSkillPresetOf(0).aimErrMul > BotSkillPresetOf(1).aimErrMul);
+    CHECK(BotSkillPresetOf(1).aimErrMul > BotSkillPresetOf(2).aimErrMul);
+    CHECK(BotSkillPresetOf(2).aimErrMul > BotSkillPresetOf(3).aimErrMul);
+    CHECK(BotSkillPresetOf(0).reactionMul > BotSkillPresetOf(3).reactionMul);
+    CHECK(BotSkillPresetOf(3).burstShots > BotSkillPresetOf(0).burstShots);
+    CHECK_NEAR(BotSkillPresetOf(99).aimErrMul, BotSkillPresetOf(3).aimErrMul, 1e-6f); // clamped
+    CHECK(std::string(BotSkillPresetOf(1).name) == "Average");
+}
+
 static void TestBotVision() {
     const float halfRad = 65.0f * 3.14159265f / 180.0f;
     const float prox = 5.5f;
@@ -534,17 +615,99 @@ static void TestSnapDown() {
     CHECK_NEAR(b.pos.y, 0.0f, 0.001f);
 }
 
+// Swimming: ocean maps (seaFloorY < water level) support buoyancy, diving
+// and climbing out onto shores; land maps are unaffected.
+static void TestSwimming() {
+    GameMap lm;
+    lm.halfSize = 64.0f;
+    lm.seaFloorY = -4.0f;
+    MapBox shore;
+    shore.bounds.min = {-30, -2, -5};
+    shore.bounds.max = {0, 0, 5}; // land plateau, top y=0, west side
+    shore.kind = BoxKind::Terrain;
+    shore.r = shore.g = shore.b = 100;
+    lm.boxes.push_back(shore);
+    lm.spawns.push_back({5, 0, 0});
+
+    CHECK_NEAR(GroundTopAt(lm, -1, 0, kPlayerHalf, 0.0f), 0.0f, 0.001f);
+    CHECK_NEAR(GroundTopAt(lm, 5, 0, kPlayerHalf, 0.0f), -4.0f, 0.001f);
+
+    PlayerBody b;
+    b.pos = {5, -0.2f, 0}; // just above the water over the ocean
+    b.vel = {0, 0, 0};
+    MoveInput idle;
+    for (int i = 0; i < 120; i++) StepBody(b, idle, 1.0f / 60.0f, lm);
+    CHECK(b.swimming);
+    CHECK(b.pos.y < kWaterLevel);       // submerged
+    CHECK(b.pos.y > -3.9f);             // buoyant: not sunk to the seabed
+
+    MoveInput up;
+    up.jump = true;
+    for (int i = 0; i < 180; i++) StepBody(b, up, 1.0f / 60.0f, lm);
+    CHECK(b.swimming);
+    CHECK(b.pos.y > kWaterLevel - 1.45f); // risen to treading height
+
+    MoveInput dive;
+    dive.crouch = true;
+    for (int i = 0; i < 120; i++) StepBody(b, dive, 1.0f / 60.0f, lm);
+    CHECK(b.pos.y < -2.0f); // crouch dives deep
+
+    // Swim west onto the shore plateau: climb out and stand on land.
+    MoveInput west;
+    west.wishDir = {-1, 0, 0};
+    west.jump = true;
+    for (int i = 0; i < 300 && (b.swimming || !b.grounded); i++)
+        StepBody(b, west, 1.0f / 60.0f, lm);
+    CHECK(!b.swimming);
+    CHECK(b.grounded);
+    CHECK_NEAR(b.pos.y, 0.0f, 0.01f);
+    CHECK(b.pos.x < 0.4f);
+}
+
+static void TestVehicles() {
+    GameMap arena = BuildArenaMap();
+    Vehicle v;
+    v.id = 0;
+    v.pos = {24, 0, 28}; // perimeter lane (verified clear), facing -Z
+    v.yaw = 0.0f;
+    VehicleInput full; full.throttle = 1.0f;
+    for (int i = 0; i < 120; i++) StepVehicle(v, full, 1.0f / 60.0f, arena);
+    CHECK(v.speed > 8.0f);          // accelerates
+    CHECK(v.pos.z < 10.0f);         // moved north
+    // Keeps driving until the perimeter wall stops it (no tunnelling).
+    for (int i = 0; i < 600; i++) StepVehicle(v, full, 1.0f / 60.0f, arena);
+    CHECK(v.pos.z > -31.5f);
+    // Steering turns the vehicle.
+    Vehicle v2;
+    v2.pos = {24, 0, 28};
+    v2.speed = 10.0f;
+    VehicleInput steer; steer.throttle = 1.0f; steer.steer = 1.0f;
+    for (int i = 0; i < 60; i++) StepVehicle(v2, steer, 1.0f / 60.0f, arena);
+    CHECK(v2.yaw > 0.3f);
+    // Water edge blocks a car on the ocean map.
+    GameMap city = BuildCityMap();
+    Vehicle boat = Vehicle{};
+    boat.pos = {0, 0, -500};
+    boat.yaw = 0.0f; // north, toward the bridge gap... central edge at -512
+    boat.speed = 12.0f;
+    VehicleInput cruise; cruise.throttle = 1.0f;
+    for (int i = 0; i < 600; i++) StepVehicle(boat, cruise, 1.0f / 60.0f, city);
+    // The bridge at x=0 is driveable: the car crosses the channel on its deck
+    // (it must never sink into the water).
+    CHECK(boat.pos.y > -1.0f);
+}
+
 static void TestNoclip() {
-    GameMap map = BuildErangelMap();
+    GameMap map = BuildCityMap();
     // Noclip flies through the perimeter wall and vertically.
     {
         PlayerBody b;
-        b.pos = {0, 0, -505};
+        b.pos = {0, 0, -2040};
         b.noclip = true;
         MoveInput in;
         in.wishDir = {0, 0, -1};
         StepSeconds(b, in, 1.0f, map);
-        CHECK(b.pos.z < -514.0f); // through the north seawall (inner face z=-511)
+        CHECK(b.pos.z < -2050.0f); // through the north seawall (inner face z=-2047)
         CHECK(!b.grounded);
         in.wishDir = {0, 0, 0};
         in.jump = true;
@@ -558,11 +721,11 @@ static void TestNoclip() {
     // Contrast: without noclip the same move is stopped by the wall.
     {
         PlayerBody b;
-        b.pos = {0, 0, -505};
+        b.pos = {0, 0, -2040};
         MoveInput in;
         in.wishDir = {0, 0, -1};
         StepSeconds(b, in, 1.0f, map);
-        CHECK(b.pos.z > -511.3f);
+        CHECK(b.pos.z > -2046.8f);
     }
 }
 
@@ -572,9 +735,12 @@ int main() {
     TestMap();
     TestPhysics();
     TestSnapDown();
+    TestSwimming();
+    TestVehicles();
     TestNoclip();
     TestBhop();
     TestWeapons();
+    TestRecoilAndSkills();
     TestBotVision();
     TestProtocol();
     TestAudio();

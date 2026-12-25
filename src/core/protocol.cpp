@@ -88,7 +88,7 @@ std::vector<uint8_t> MakeWelcome(uint32_t yourId, uint8_t mapId) {
     return w.data;
 }
 std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc::Vec3 &vel,
-                                     float yaw, float pitch, uint8_t flags) {
+                                     float yaw, float pitch, uint8_t flags, uint32_t ackSeq) {
     Writer w = Begin(Pkt::PlayerState);
     w.U32(id);
     w.Vec3(pos);
@@ -96,6 +96,7 @@ std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc:
     w.F32(yaw);
     w.F32(pitch);
     w.U8(flags);
+    w.U32(ackSeq);
     return w.data;
 }
 std::vector<uint8_t> MakeShot(uint32_t shooterId, uint32_t seq, const rc::Vec3 &origin,
@@ -137,11 +138,46 @@ std::vector<uint8_t> MakeDeath(uint32_t victimId, uint32_t killerId, uint32_t vi
     w.U32(killerKills);
     return w.data;
 }
-std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health) {
+std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health,
+                                   uint32_t ackSeq) {
     Writer w = Begin(Pkt::Respawn);
     w.U32(id);
     w.Vec3(pos);
     w.U32(health);
+    w.U32(ackSeq);
+    return w.data;
+}
+
+std::vector<uint8_t> MakeInput(uint32_t seq, float yaw, float pitch, float wishX, float wishZ,
+                               uint8_t buttons, int8_t lean, int8_t vehThr, int8_t vehSteer) {
+    Writer w = Begin(Pkt::Input);
+    w.U32(seq);
+    w.F32(yaw);
+    w.F32(pitch);
+    w.F32(wishX);
+    w.F32(wishZ);
+    w.U8(buttons);
+    w.U8(static_cast<uint8_t>(lean));
+    w.U8(static_cast<uint8_t>(vehThr));
+    w.U8(static_cast<uint8_t>(vehSteer));
+    return w.data;
+}
+
+std::vector<uint8_t> MakeVehicleSync(uint8_t id, const rc::Vec3 &pos, float yaw, float speed,
+                                     uint32_t driverId) {
+    Writer w = Begin(Pkt::VehicleSync);
+    w.U8(id);
+    w.Vec3(pos);
+    w.F32(yaw);
+    w.F32(speed);
+    w.U32(driverId);
+    return w.data;
+}
+
+std::vector<uint8_t> MakeVehicleAction(uint8_t action, uint8_t vehicleId) {
+    Writer w = Begin(Pkt::VehicleAction);
+    w.U8(action);
+    w.U8(vehicleId);
     return w.data;
 }
 std::vector<uint8_t> MakeHealthSync(uint32_t id, const std::string &name, uint32_t health,
@@ -240,6 +276,7 @@ bool ParsePlayerState(const std::vector<uint8_t> &data, PlayerStateMsg &out) {
     out.yaw = r.F32();
     out.pitch = r.F32();
     out.flags = r.U8();
+    out.ackSeq = r.U32();
     return r.ok;
 }
 bool ParseShot(const std::vector<uint8_t> &data, ShotMsg &out) {
@@ -292,8 +329,47 @@ bool ParseRespawn(const std::vector<uint8_t> &data, RespawnMsg &out) {
     out.id = r.U32();
     out.pos = r.Vec();
     out.health = r.U32();
+    out.ackSeq = r.U32();
     return r.ok;
 }
+
+bool ParseInput(const std::vector<uint8_t> &data, NetInputMsg &out) {
+    if (!HeaderOk(data, Pkt::Input)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.seq = r.U32();
+    out.yaw = r.F32();
+    out.pitch = r.F32();
+    out.wishX = r.F32();
+    out.wishZ = r.F32();
+    out.buttons = r.U8();
+    out.lean = static_cast<int8_t>(r.U8());
+    out.vehThr = static_cast<int8_t>(r.U8());
+    out.vehSteer = static_cast<int8_t>(r.U8());
+    return r.ok;
+}
+
+bool ParseVehicleSync(const std::vector<uint8_t> &data, VehicleSyncMsg &out) {
+    if (!HeaderOk(data, Pkt::VehicleSync)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.id = r.U8();
+    out.pos = r.Vec();
+    out.yaw = r.F32();
+    out.speed = r.F32();
+    out.driverId = r.U32();
+    return r.ok;
+}
+
+bool ParseVehicleAction(const std::vector<uint8_t> &data, VehicleActionMsg &out) {
+    if (!HeaderOk(data, Pkt::VehicleAction)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.action = r.U8();
+    out.vehicleId = r.U8();
+    return r.ok;
+}
+
 bool ParseHealthSync(const std::vector<uint8_t> &data, HealthSyncMsg &out) {
     if (!HeaderOk(data, Pkt::HealthSync)) return false;
     Reader r(data.data(), data.size());

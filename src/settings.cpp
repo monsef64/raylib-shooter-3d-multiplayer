@@ -31,6 +31,15 @@ bool Settings::Load(const std::string &path) {
             else if (key == "player_name") playerName = val;
             else if (key == "bots") bots = std::stoi(val);
             else if (key == "map") mapId = std::stoi(val);
+            else if (key == "bot_skill") botSkill = std::stoi(val);
+            else if (key == "light_shafts") lightShafts = (std::stoi(val) != 0);
+            else if (key == "key_jump") jumpKey = std::stoi(val);
+            else if (key == "key_crouch") crouchKey = std::stoi(val);
+            else if (key == "key_sprint") sprintKey = std::stoi(val);
+            else if (key == "key_reload") reloadKey = std::stoi(val);
+            else if (key == "key_lean_l") leanLeftKey = std::stoi(val);
+            else if (key == "key_lean_r") leanRightKey = std::stoi(val);
+            else if (key == "key_interact") interactKey = std::stoi(val);
             else if (key == "show_minimap") showMinimap = (val == "1" || val == "true");
             else if (key == "realistic_graphics") realisticGraphics = (val == "1" || val == "true");
         } catch (...) {
@@ -39,8 +48,17 @@ bool Settings::Load(const std::string &path) {
     }
     mouseSens = std::max(0.1f, std::min(3.0f, mouseSens));
     volume = std::max(0.0f, std::min(1.0f, volume));
-    bots = std::max(0, std::min(1024, bots));
+    bots = std::max(0, std::min(100000, bots));
     mapId = std::max(0, std::min(1, mapId));
+    botSkill = std::max(0, std::min(3, botSkill));
+    auto clampKey = [](int k) { return std::max(0, std::min(1024, k)); };
+    jumpKey = clampKey(jumpKey);
+    crouchKey = clampKey(crouchKey);
+    sprintKey = clampKey(sprintKey);
+    reloadKey = clampKey(reloadKey);
+    leanLeftKey = clampKey(leanLeftKey);
+    leanRightKey = clampKey(leanRightKey);
+    interactKey = clampKey(interactKey);
     return true;
 }
 
@@ -53,6 +71,15 @@ bool Settings::Save(const std::string &path) const {
     out << "player_name=" << playerName << "\n";
     out << "bots=" << bots << "\n";
     out << "map=" << mapId << "\n";
+    out << "bot_skill=" << botSkill << "\n";
+    out << "light_shafts=" << (lightShafts ? 1 : 0) << "\n";
+    out << "key_jump=" << jumpKey << "\n";
+    out << "key_crouch=" << crouchKey << "\n";
+    out << "key_sprint=" << sprintKey << "\n";
+    out << "key_reload=" << reloadKey << "\n";
+    out << "key_lean_l=" << leanLeftKey << "\n";
+    out << "key_lean_r=" << leanRightKey << "\n";
+    out << "key_interact=" << interactKey << "\n";
     out << "show_minimap=" << (showMinimap ? 1 : 0) << "\n";
     out << "realistic_graphics=" << (realisticGraphics ? 1 : 0) << "\n";
     return true;

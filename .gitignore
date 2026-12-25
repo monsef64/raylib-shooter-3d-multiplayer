@@ -1,6 +1,8 @@
 # Build output
 /build/
 build*/
+build-android/
+dist-android/
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
