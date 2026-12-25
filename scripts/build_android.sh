@@ -2,9 +2,18 @@
 # Build the offline Android APK (no Steamworks) with the NDK toolchain.
 # The game boots into an offline bot match with on-screen touch controls.
 #
-# Requires: ANDROID_SDK_ROOT (or ANDROID_HOME) with build-tools + a platform
-# android.jar, ANDROID_NDK_HOME pointing at an NDK (r25+). Java (keytool) is
-# needed only to create the throwaway debug signing key.
+# Packaging notes (learned from v1.4.0's "App not installed" failures):
+#  * FAT APK: both arm64-v8a and armeabi-v7a libraries, so 32-bit-only
+#    devices can install it too (arm64-only gave INSTALL_FAILED_NO_MATCHING_ABIS).
+#  * minSdk 21 in the manifest, so pre-Android-8 phones are covered.
+#  * Native libraries are stored UNCOMPRESSED (zip -0) and aligned to a
+#    16 KB page size (zipalign -P 16). Android 15+ devices with 16 KB pages
+#    refuse to install APKs whose .so files are not 16 KB aligned; with
+#    extractNativeLibs=false the system memory-maps them directly.
+#
+# Requires: ANDROID_SDK_ROOT (or ANDROID_HOME) with build-tools 35+, a
+# platform android.jar, ANDROID_NDK_HOME (r25+), and Java (keytool) for the
+# throwaway debug signing key.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,36 +22,44 @@ NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK:-}}"
 [ -n "$SDK" ] || { echo "ANDROID_SDK_ROOT is not set" >&2; exit 1; }
 [ -n "$NDK" ] || { echo "ANDROID_NDK_HOME is not set" >&2; exit 1; }
 
-ABI="${ANDROID_ABI:-arm64-v8a}"
-API="${ANDROID_API:-26}"
+ABIS="${ANDROID_ABIS:-arm64-v8a armeabi-v7a}"
+MIN_API="${ANDROID_MIN_API:-21}"     # native compile floor (matches manifest)
+JAR_API="${ANDROID_API:-35}"         # platform jar used by aapt2
 BT="$(ls -d "$SDK"/build-tools/*/ | sort -V | tail -1)"
-ANDROID_JAR="$SDK/platforms/android-$API/android.jar"
+ANDROID_JAR="$SDK/platforms/android-$JAR_API/android.jar"
 [ -f "$ANDROID_JAR" ] || ANDROID_JAR="$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)"
-echo "SDK=$SDK NDK=$NDK ABI=$ABI API=$API build-tools=$BT jar=$ANDROID_JAR"
-
-cmake -B build-android -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI="$ABI" \
-    -DANDROID_PLATFORM="android-$API" \
-    -DPLATFORM=Android \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DUSE_STEAMWORKS=OFF
-cmake --build build-android -j
-
-SO="$(find build-android -name 'libblockyard3d.so' | head -1)"
-[ -n "$SO" ] || { echo "libblockyard3d.so not found" >&2; exit 1; }
+echo "SDK=$SDK NDK=$NDK ABIS=$ABIS minApi=$MIN_API jar=$ANDROID_JAR build-tools=$BT"
 
 OUT="dist-android"
 rm -rf "$OUT"
-mkdir -p "$OUT/lib/$ABI"
-cp "$SO" "$OUT/lib/$ABI/libblockyard3d.so"
+mkdir -p "$OUT/lib"
 
-# Base APK with manifest + game assets (sfx wavs), then add the native lib.
+for ABI in $ABIS; do
+    BUILD_DIR="build-android-$ABI"
+    cmake -B "$BUILD_DIR" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI="$ABI" \
+        -DANDROID_PLATFORM="android-$MIN_API" \
+        -DPLATFORM=Android \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DUSE_STEAMWORKS=OFF
+    cmake --build "$BUILD_DIR" -j
+    SO="$(find "$BUILD_DIR" -name 'libblockyard3d.so' | head -1)"
+    [ -n "$SO" ] || { echo "libblockyard3d.so not found for $ABI" >&2; exit 1; }
+    mkdir -p "$OUT/lib/$ABI"
+    cp "$SO" "$OUT/lib/$ABI/libblockyard3d.so"
+    echo "staged $ABI: $SO"
+done
+
+# Base APK with manifest + game assets (sfx wavs), then STORE the native libs
+# uncompressed (zip -0) so they can be page-aligned and memory-mapped.
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
     --manifest android/AndroidManifest.xml -A assets
-(cd "$OUT" && zip -qr base.apk "lib/$ABI/libblockyard3d.so")
+(cd "$OUT" && zip -0 -qr base.apk lib)
 
-"$BT/zipalign" -f 4 "$OUT/base.apk" "$OUT/aligned.apk"
+# 16 KB page alignment for every .so (Android 15+ requirement), then verify.
+"$BT/zipalign" -f -P 16 -v 4 "$OUT/base.apk" "$OUT/aligned.apk"
+"$BT/zipalign" -c -P 16 -v 4 "$OUT/aligned.apk"
 
 KEYSTORE="$OUT/debug.keystore"
 if [ ! -f "$KEYSTORE" ]; then
@@ -50,7 +67,9 @@ if [ ! -f "$KEYSTORE" ]; then
         -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
         -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
 fi
+# v1+v2+v3: v1 keeps API 21-23 devices installable, v2/v3 for modern ones.
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+    --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
     --out "$OUT/blockyard3d-android.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify --verbose "$OUT/blockyard3d-android.apk" | head -5
+"$BT/apksigner" verify --verbose --print-certs "$OUT/blockyard3d-android.apk" | head -8
 echo "APK built: $OUT/blockyard3d-android.apk ($(stat -c%s "$OUT/blockyard3d-android.apk") bytes)"
