@@ -38,7 +38,7 @@ bool Settings::Load(const std::string &path) {
     }
     mouseSens = std::max(0.1f, std::min(3.0f, mouseSens));
     volume = std::max(0.0f, std::min(1.0f, volume));
-    bots = std::max(0, std::min(5, bots));
+    bots = std::max(0, std::min(1024, bots));
     return true;
 }
 

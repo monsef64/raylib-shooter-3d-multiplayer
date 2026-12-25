@@ -18,6 +18,7 @@
 #include <ctime>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <random>
 #include <string>
@@ -228,7 +229,7 @@ Texture2D MakeDetailTexture(int kind, uint32_t seed) {
     UnloadImage(img);
     if (tex.id != 0) {
         GenTextureMipmaps(&tex);
-        SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_8X);
+        SetTextureFilter(tex, TEXTURE_FILTER_ANISOTROPIC_16X);
         SetTextureWrap(tex, TEXTURE_WRAP_REPEAT);
     }
     return tex;
@@ -439,6 +440,10 @@ struct PlayerEnt {
 
 struct BotBrain {
     uint32_t id = 0;
+    uint32_t targetId = 0;   // cached scan target (scans are staggered)
+    bool seesTarget = false; // last scan had line of sight on targetId
+    float scanTimer = 0.0f;  // vision scan countdown (staggered per bot)
+    float simDt = 0.0f;      // batched physics dt for far-away bots
     Vec3 waypoint;
     float fireTimer = 1.0f;
     float thinkTimer = 0.0f;
@@ -496,7 +501,7 @@ int main(int argc, char **argv) {
     Settings settings;
     settings.Load();
     if (!cli.name.empty()) settings.playerName = cli.name;
-    if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 5);
+    if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 1024);
 
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_MSAA_4X_HINT);
@@ -578,7 +583,7 @@ void main()
     vec4 lp = lightVP * vec4(fragPosition, 1.0);
     lp.xyz /= lp.w;
     lp.xyz = (lp.xyz + 1.0) / 2.0;
-    float bias = max(0.0002 * (1.0 - dot(normal, l)), 0.00002) + 0.00001;
+    float bias = max(0.0006 * (1.0 - dot(normal, l)), 0.00006) + 0.00003; // stronger: kills ground shadow-acne flicker
     int sc = 0;
     int samples = 0;
     vec2 texel = vec2(1.0 / float(shadowMapResolution));
@@ -798,6 +803,13 @@ void main()
         return it == ents.end() ? nullptr : &it->second;
     };
     auto LocalEnt = [&]() -> PlayerEnt * { return EntOf(localId); };
+    // Advertised/admission counts cover real players only; bots are extra.
+    auto RealPlayerCount = [&]() -> uint32_t {
+        uint32_t n = 0;
+        for (auto &kv : ents)
+            if (!kv.second.isBot) n++;
+        return n;
+    };
 
     auto ResetSession = [&]() {
         ents.clear();
@@ -853,7 +865,15 @@ void main()
 
     auto PickSpawnFor = [&](uint32_t selfId) -> Vec3 {
         int idx = PickSpawn(map, EnemyPositions(selfId));
-        return map.spawns[static_cast<size_t>(idx)];
+        Vec3 base = map.spawns[static_cast<size_t>(idx)];
+        // Jitter so hundreds of bots spawning at once don't stack on one point.
+        std::uniform_real_distribution<float> jit(-7.0f, 7.0f);
+        for (int t = 0; t < 8; t++) {
+            Vec3 cand{base.x + jit(rng), 0.0f, base.z + jit(rng)};
+            cand.y = 0.0f;
+            if (!BodyCollides(map, cand, kPlayerHeight)) return cand;
+        }
+        return base;
     };
 
     auto SpawnParticles = [&](const Vec3 &point, Color color, int count, float speed, float size) {
@@ -1305,14 +1325,15 @@ void main()
     auto CreateBot = [&](int i) {
         static const char *botNames[] = {"BOT-Alpha", "BOT-Bravo", "BOT-Charlie", "BOT-Delta", "BOT-Echo"};
         PlayerEnt e;
-        e.id = 900u + static_cast<uint32_t>(i);
-        e.name = botNames[i % 5];
+        e.id = kBotIdBase + static_cast<uint32_t>(i);
+        e.name = (i < 5) ? botNames[i] : "BOT-" + std::to_string(i + 1);
         e.isBot = true;
         e.body.pos = PickSpawnFor(e.id);
         e.renderPos = e.body.pos;
         e.body.yaw = std::atan2(-e.body.pos.x, e.body.pos.z);
         e.renderYaw = e.body.yaw;
         e.lastSeen = now;
+        e.posKnown = true;
         ents[e.id] = e;
         BotBrain b;
         b.id = e.id;
@@ -1336,7 +1357,7 @@ void main()
         localBody = PlayerEnt{}.body;
         localBody.pos = map.spawns[0];
         localBody.yaw = 0.0f;
-        for (int i = 0; i < botCount; i++) CreateBot(i);
+        for (int i = 0; i < botCount && i < static_cast<int>(kMaxBots); i++) CreateBot(i);
         state = AppState::InGame;
         DisableCursor();
         AddFeed("Offline match - " + std::to_string(botCount) + " bots", Color{180, 220, 255, 255});
@@ -1358,8 +1379,8 @@ void main()
         localBody = PlayerEnt{}.body;
         localBody.pos = map.spawns[0];
         localBody.yaw = 0.0f;
-        for (int i = 0; i < botCount; i++) CreateBot(i);
-        transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+        for (int i = 0; i < botCount && i < static_cast<int>(kMaxBots); i++) CreateBot(i);
+        transport->SetAdvertisedPlayers(RealPlayerCount(), kMaxPlayers);
         state = AppState::InGame;
         DisableCursor();
         AddFeed("Hosting '" + serverName + "'", Color{180, 220, 255, 255});
@@ -1407,7 +1428,7 @@ void main()
         if (peer) peerToId.erase(peer);
         if (!offline) {
             transport->Broadcast(MakeLeave(id, name));
-            transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+            transport->SetAdvertisedPlayers(RealPlayerCount(), kMaxPlayers);
         }
         AddFeed(name + " left", Color{170, 180, 200, 255});
     };
@@ -1507,7 +1528,7 @@ void main()
                     break;
                 }
                 if (peerToId.count(msg.peer)) break; // duplicate hello
-                if (ents.size() >= kMaxPlayers) {
+                if (RealPlayerCount() >= kMaxPlayers) {
                     transport->SendToPeer(msg.peer, MakeChat(0, "SERVER", "Server is full"));
                     break;
                 }
@@ -1540,7 +1561,7 @@ void main()
                             static_cast<uint8_t>(std::min(o.rockets, 255))));
                 }
                 BroadcastHealthSync(e);
-                transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
+                transport->SetAdvertisedPlayers(RealPlayerCount(), kMaxPlayers);
                 AddFeed(name + " joined", Color{170, 230, 170, 255});
                 break;
             }
@@ -1801,7 +1822,7 @@ void main()
             ChatMsg chat;
             if (!ParseChat(msg.data, chat)) break;
             PlayerEnt *sender = EntOf(chat.fromId);
-            if (chat.fromId >= 900 || (sender && sender->isBot)) break; // bots don't chat
+            if (chat.fromId >= kBotIdBase || (sender && sender->isBot)) break; // bots don't chat
             AddChat(chat.fromName, chat.text);
             break;
         }
@@ -1890,56 +1911,106 @@ void main()
 
     // ---- Bot simulation (host only) ---------------------------------------------
     auto SimulateBots = [&](float dt) {
-        std::uniform_real_distribution<float> posDist(-28.0f, 28.0f);
+        const float W = std::max(0.0f, map.halfSize - 24.0f);
+        std::uniform_real_distribution<float> posDist(-W, W);
         std::uniform_real_distribution<float> coneDist(-1.0f, 1.0f);
+        // Spatial hash of living ents (20 m cells) rebuilt each tick: vision
+        // scans only visit neighbourhood cells instead of every ent, which is
+        // what keeps 1024 bots affordable. Scans are also staggered (each bot
+        // rescans ~every 0.18 s, phase-offset by id) and far-away bots batch
+        // their physics at 1/3 rate with accumulated dt.
+        const float cell = 20.0f;
+        auto cellKey = [&](float px, float pz) -> long long {
+            int cx = static_cast<int>(std::floor(px / cell));
+            int cz = static_cast<int>(std::floor(pz / cell));
+            return (static_cast<long long>(cx + 2048) << 32) |
+                   static_cast<long long>(static_cast<uint32_t>(cz + 2048));
+        };
+        std::unordered_map<long long, std::vector<PlayerEnt *>> cells;
+        cells.reserve(ents.size() * 2);
+        for (auto &kv : ents) {
+            PlayerEnt &e = kv.second;
+            if (!e.alive) continue;
+            Vec3 ep = e.id == localId ? localBody.pos : e.body.pos;
+            cells[cellKey(ep.x, ep.z)].push_back(&e);
+        }
+        static int simFrame = 0;
+        simFrame++;
         for (BotBrain &brain : bots) {
             PlayerEnt *ent = EntOf(brain.id);
             if (!ent || !ent->alive) continue;
             brain.thinkTimer -= dt;
             brain.strafeTimer -= dt;
+            brain.simDt += dt;
             if (brain.strafeTimer <= 0.0f) {
                 brain.strafeTimer = 0.7f + static_cast<float>(rng() % 100) / 80.0f;
                 brain.strafeDir = (rng() % 2) ? 1.0f : -1.0f;
             }
+            // Far from the host player nobody can see this bot: physics at
+            // 1/3 rate (batched dt keeps its speed unchanged).
+            bool farBot = LengthSq(ent->body.pos - localBody.pos) > 300.0f * 300.0f;
+            if (farBot && ((simFrame + static_cast<int>(brain.id % 3u)) % 3 != 0)) {
+                brain.scanTimer -= dt;
+                continue;
+            }
+            float stepDt = brain.simDt;
+            brain.simDt = 0.0f;
 
-            // Nearest living opponent inside the bot's vision cone with
-            // line of sight. Anyone behind the bot stays unseen (unless
-            // point-blank): bots have eyes, not wallhacks.
-            PlayerEnt *target = nullptr;
-            float bestDist = 1e9f;
-            bool visible = false;
-            for (auto &kv : ents) {
-                PlayerEnt &o = kv.second;
-                if (o.id == ent->id || !o.alive) continue;
-                if (o.id == localId && noTargetCheat) continue; // console cheat
-                Vec3 oPos = o.id == localId ? localBody.pos : o.body.pos;
-                float d = Length(oPos - ent->body.pos);
-                if (d >= bestDist) continue;
-                if (!InFieldOfView(ent->body.pos, ent->body.yaw, oPos, kBotHalfFovRad,
-                                   kBotProximitySense))
-                    continue;
-                Vec3 eye = ent->body.Eye();
-                Vec3 chest = oPos + Vec3{0, 1.25f, 0};
-                Vec3 to = chest - eye;
-                float dist = Length(to);
-                if (dist <= 0.001f) continue;
-                RayHit wh = RaycastMap(map, eye, Normalize(to), dist);
-                if (!wh.hit || wh.t > dist - 0.6f) {
-                    target = &o;
-                    bestDist = d;
-                    visible = true;
+            // Staggered vision scan: nearest living opponent inside the cone
+            // with line of sight, searched only in nearby cells (<= ~110 m).
+            brain.scanTimer -= dt;
+            if (brain.scanTimer <= 0.0f) {
+                brain.scanTimer = 0.16f + static_cast<float>(brain.id % 5u) * 0.008f;
+                PlayerEnt *best = nullptr;
+                float bestDist = 1e9f;
+                Vec3 bp = ent->body.pos;
+                int bcx = static_cast<int>(std::floor(bp.x / cell));
+                int bcz = static_cast<int>(std::floor(bp.z / cell));
+                for (int cx = bcx - 4; cx <= bcx + 4; cx++) {
+                    for (int cz = bcz - 4; cz <= bcz + 4; cz++) {
+                        auto it = cells.find(cellKey(cx * cell + cell * 0.5f, cz * cell + cell * 0.5f));
+                        if (it == cells.end()) continue;
+                        for (PlayerEnt *o : it->second) {
+                            if (o->id == ent->id || !o->alive) continue;
+                            if (o->id == localId && noTargetCheat) continue; // console cheat
+                            Vec3 oPos = o->id == localId ? localBody.pos : o->body.pos;
+                            float d = Length(oPos - bp);
+                            if (d >= bestDist || d > 110.0f) continue;
+                            if (!InFieldOfView(bp, ent->body.yaw, oPos, kBotHalfFovRad,
+                                               kBotProximitySense))
+                                continue;
+                            Vec3 eye = ent->body.Eye();
+                            Vec3 chest = oPos + Vec3{0, 1.25f, 0};
+                            Vec3 to = chest - eye;
+                            float dist = Length(to);
+                            if (dist <= 0.001f) continue;
+                            RayHit wh = RaycastMap(map, eye, Normalize(to), dist);
+                            if (!wh.hit || wh.t > dist - 0.6f) {
+                                best = o;
+                                bestDist = d;
+                            }
+                        }
+                    }
+                }
+                brain.targetId = best ? best->id : 0;
+                brain.seesTarget = best != nullptr;
+                if (best) {
+                    brain.lastTargetPos = best->id == localId ? localBody.pos : best->body.pos;
+                    brain.memoryTimer = 2.0f;
                 }
             }
-            if (target && visible) {
-                brain.lastTargetPos = target->id == localId ? localBody.pos : target->body.pos;
-                brain.memoryTimer = 2.0f;
-            } else {
-                brain.memoryTimer = std::max(0.0f, brain.memoryTimer - dt);
+            if (!brain.seesTarget) brain.memoryTimer = std::max(0.0f, brain.memoryTimer - dt);
+            PlayerEnt *target = brain.targetId ? EntOf(brain.targetId) : nullptr;
+            if (target && !target->alive) {
+                target = nullptr;
+                brain.targetId = 0;
+                brain.seesTarget = false;
             }
+            bool visible = target != nullptr && brain.seesTarget;
 
             MoveInput input;
             input.speedMul = 0.92f;
-            if (target && visible) {
+            if (visible) {
                 Vec3 oPos = target->id == localId ? localBody.pos : target->body.pos;
                 Vec3 toTarget = oPos - ent->body.pos;
                 toTarget.y = 0.0f;
@@ -1966,7 +2037,7 @@ void main()
                     hostValidateShot(ent->id, eye, aim, brain.seq, WeaponId::M4);
                 }
             } else {
-                if (brain.memoryTimer > 0.0f) brain.waypoint = brain.lastTargetPos; // hunt last seen
+                if (brain.memoryTimer > 0.0f) brain.waypoint = brain.lastTargetPos; // hunt last seen/heard
                 Vec3 delta = brain.waypoint - ent->body.pos;
                 float wpDist = std::sqrt(delta.x * delta.x + delta.z * delta.z);
                 if (brain.thinkTimer <= 0.0f || wpDist < 2.0f) {
@@ -1987,7 +2058,7 @@ void main()
                     input.jump = true;
                 }
             }
-            StepBody(ent->body, input, dt, map);
+            StepBody(ent->body, input, stepDt, map);
         }
     };
 
@@ -2108,26 +2179,28 @@ void main()
                     int v = std::atoi(arg.c_str());
                     if (v >= 1) n = v;
                 }
-                n = std::min(n, 8);
+                n = std::min(n, static_cast<int>(kMaxBots));
                 int added = 0;
-                while (added < n && ents.size() < kMaxPlayers) {
+                while (added < n && bots.size() < kMaxBots) {
                     uint32_t slot = 0;
-                    while (EntOf(900u + slot)) slot++;
+                    while (EntOf(kBotIdBase + slot)) slot++;
                     CreateBot(static_cast<int>(slot));
                     added++;
                     if (!offline) {
-                        if (PlayerEnt *b = EntOf(900u + slot)) BroadcastHealthSync(*b);
+                        if (PlayerEnt *b = EntOf(kBotIdBase + slot)) BroadcastHealthSync(*b);
                     }
                 }
                 if (added > 0 && !offline)
-                    transport->SetAdvertisedPlayers(static_cast<uint32_t>(ents.size()), kMaxPlayers);
-                AddConsoleLine("Added " + std::to_string(added) + " bot(s). Players: " +
-                                   std::to_string(ents.size()) + "/" +
-                                   std::to_string(kMaxPlayers) + ".",
+                    transport->SetAdvertisedPlayers(RealPlayerCount(), kMaxPlayers);
+                AddConsoleLine("Added " + std::to_string(added) + " bot(s). Bots: " +
+                                   std::to_string(bots.size()) + "/" +
+                                   std::to_string(kMaxBots) + ".",
                                added > 0 ? 1 : 2);
             }
         } else if (cmd == "map") {
-            AddConsoleLine("Only one map: BLOCKYARD (64x64 m).");
+            AddConsoleLine(std::string("Map: ") + GameMap::kName + " (" +
+                               std::to_string(static_cast<int>(map.halfSize * 2.0f)) + "x" +
+                               std::to_string(static_cast<int>(map.halfSize * 2.0f)) + " m island).");
         } else if (cmd == "version") {
             AddConsoleLine("BLOCKYARD 3D - protocol v" + std::to_string(kProtocolVersion) +
                            ", backend " + transport->BackendName() +
@@ -2297,18 +2370,28 @@ void main()
                 }
             }
 
-            // Periodic state broadcast.
+            // Periodic state broadcast, interest-managed per client: each
+            // peer only receives states for ents within 260 m of their player
+            // (plus themselves). At 1024 bots this keeps per-client traffic
+            // sustainable on a large map instead of a flat 20 pkt/s/ent flood.
             stateTimer -= dt;
             if (!offline && stateTimer <= 0.0) {
                 stateTimer = kStateSendInterval;
-                for (auto &kv : ents) {
-                    PlayerEnt &e = kv.second;
-                    uint8_t flags = 0;
-                    if (e.body.grounded) flags |= kStateGrounded;
-                    if (e.body.crouch) flags |= kStateCrouch;
-                    if (e.alive) flags |= kStateAlive;
-                    transport->Broadcast(MakePlayerState(e.id, e.body.pos, e.body.vel, e.body.yaw,
-                                                         e.body.pitch, flags));
+                const float kInterest2 = 260.0f * 260.0f;
+                for (auto &pr : peerToId) {
+                    PlayerEnt *viewer = EntOf(pr.second);
+                    if (!viewer) continue;
+                    Vec3 vpos = viewer->body.pos;
+                    for (auto &kv : ents) {
+                        PlayerEnt &e = kv.second;
+                        if (e.id != viewer->id && LengthSq(e.body.pos - vpos) > kInterest2) continue;
+                        uint8_t flags = 0;
+                        if (e.body.grounded) flags |= kStateGrounded;
+                        if (e.body.crouch) flags |= kStateCrouch;
+                        if (e.alive) flags |= kStateAlive;
+                        transport->SendToPeer(pr.first, MakePlayerState(e.id, e.body.pos, e.body.vel,
+                                                                        e.body.yaw, e.body.pitch, flags));
+                    }
                 }
                 for (auto &r : hostRockets) {
                     transport->Broadcast(MakeRocketState(r.ownerId, r.seq, r.pos, r.vel, r.alive));
@@ -2590,7 +2673,7 @@ void main()
             e.renderYaw = AngleDamp(e.renderYaw, e.body.yaw, 11.0f, dt);
             // Other players'/bots' footsteps: deliberately quiet and short-range
             // so the soundscape stays undisturbed (own steps are much clearer).
-            if (state == AppState::InGame && !paused && e.alive) {
+            if (state == AppState::InGame && !paused && e.alive && (isHost || e.posKnown)) {
                 float eSpeed = std::sqrt(e.body.vel.x * e.body.vel.x + e.body.vel.z * e.body.vel.z);
                 float stride = e.body.crouch ? 1.05f : (eSpeed > 6.5f ? 2.5f : 1.9f);
                 if (AccumulateFootstep(prev, e.renderPos, e.body.grounded, e.stepAnchor,
@@ -2662,14 +2745,27 @@ void main()
         // Solid world, drawn twice when shadows are on: once into the shadow
         // map from the light's view, once for real with the shadow shader.
         auto DrawSolidWorld = [&](bool forShadow) {
+        const bool largeMap = H > 64.0f;
         const bool useReal = settings.realisticGraphics && gfx.ready && !forShadow;
         const bool realDetail = settings.realisticGraphics && gfx.ready;
         auto DrawTexturedBox = [&](const Model &model, const Vec3 &center, const Vec3 &size, Color tint) {
             DrawModelEx(model, ToRay(center), {0, 1, 0}, 0.0f,
                         {size.x * 0.5f, size.y * 0.5f, size.z * 0.5f}, tint);
         };
-        // Ground + arena floor.
-        if (useReal) {
+        // Ground + arena floor. On the large island this is water plus a
+        // single island slab whose top is the ground (top y = 0.01): stacked
+        // near-coplanar ground layers were the source of ground flicker.
+        if (largeMap) {
+            if (useReal) {
+                DrawTexturedBox(gfx.groundModel, {0, -0.55f, 0}, {6000.0f, 0.12f, 6000.0f},
+                                Color{42, 92, 134, 255});
+                DrawTexturedBox(gfx.groundModel, {0, -0.30f, 0}, {2 * H + 1.0f, 0.62f, 2 * H + 1.0f},
+                                Color{104, 110, 84, 255});
+            } else {
+                DrawCube({0, -0.55f, 0}, 6000.0f, 0.12f, 6000.0f, Color{38, 84, 120, 255});
+                DrawCube({0, -0.30f, 0}, 2 * H + 1.0f, 0.62f, 2 * H + 1.0f, Color{96, 104, 82, 255});
+            }
+        } else if (useReal) {
             DrawTexturedBox(gfx.groundModel, {0, -0.07f, 0}, {500.0f, 0.12f, 500.0f}, Color{92, 104, 78, 255});
             DrawTexturedBox(gfx.groundModel, {0, -0.01f, 0}, {2 * H + 1.0f, 0.04f, 2 * H + 1.0f},
                             Color{104, 108, 116, 255});
@@ -2677,10 +2773,14 @@ void main()
             DrawCube({0, -0.07f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
             DrawCube({0, -0.01f, 0}, 2 * H + 1.0f, 0.04f, 2 * H + 1.0f, Color{96, 100, 108, 255});
         }
-        // Yard stripes for scale.
-        for (float line = -H; line <= H; line += 8.0f) {
-            DrawCube({line, 0.015f, 0}, 0.12f, 0.02f, 2 * H, Color{120, 126, 134, 255});
-            DrawCube({0, 0.015f, line}, 2 * H, 0.02f, 0.12f, Color{120, 126, 134, 255});
+        // Yard stripes for scale (classic small arena only; the island has
+        // roads/fields). Raised well above the floor top: the old 5 mm
+        // separation z-fought/flickered at glancing angles.
+        if (!largeMap) {
+            for (float line = -H; line <= H; line += 8.0f) {
+                DrawCube({line, 0.04f, 0}, 0.12f, 0.03f, 2 * H, Color{120, 126, 134, 255});
+                DrawCube({0, 0.04f, line}, 2 * H, 0.03f, 0.12f, Color{120, 126, 134, 255});
+            }
         }
         // Collidable cover blocks.
         for (const MapBox &box : map.boxes) {
@@ -2689,6 +2789,13 @@ void main()
                    (box.bounds.min.z + box.bounds.max.z) * 0.5f};
             Vec3 s{box.bounds.max.x - box.bounds.min.x, box.bounds.max.y - box.bounds.min.y,
                    box.bounds.max.z - box.bounds.min.z};
+            {   // distance culling: far boxes are skipped in both passes
+                Vec3 closest{ClampF(camPos.x, box.bounds.min.x, box.bounds.max.x),
+                             ClampF(camPos.y, box.bounds.min.y, box.bounds.max.y),
+                             ClampF(camPos.z, box.bounds.min.z, box.bounds.max.z)};
+                float cullD = forShadow ? 190.0f : (state == AppState::Menu ? 900.0f : 420.0f);
+                if (LengthSq(camPos - closest) > cullD * cullD) continue;
+            }
             Color col{box.r, box.g, box.b, 255};
             if (useReal) {
                 const Model &texModel = box.kind == BoxKind::Crate ? gfx.crateModel
@@ -2703,7 +2810,7 @@ void main()
                 Color topCol{static_cast<uint8_t>(std::min(255, box.r + 26)),
                              static_cast<uint8_t>(std::min(255, box.g + 26)),
                              static_cast<uint8_t>(std::min(255, box.b + 26)), 255};
-                DrawCube({c.x, box.bounds.max.y + 0.012f, c.z}, s.x * 0.995f, 0.025f, s.z * 0.995f, topCol);
+                DrawCube({c.x, box.bounds.max.y + 0.02f, c.z}, s.x * 0.995f, 0.025f, s.z * 0.995f, topCol);
                 Color wire{static_cast<uint8_t>(box.r * 0.55f), static_cast<uint8_t>(box.g * 0.55f),
                            static_cast<uint8_t>(box.b * 0.55f), 255};
                 DrawCubeWires(ToRay(c), s.x, s.y, s.z, wire);
@@ -2716,6 +2823,13 @@ void main()
                    (box.bounds.min.z + box.bounds.max.z) * 0.5f};
             Vec3 s{box.bounds.max.x - box.bounds.min.x, box.bounds.max.y - box.bounds.min.y,
                    box.bounds.max.z - box.bounds.min.z};
+            {   // decor culling (same ranges as collidable boxes)
+                Vec3 closest{ClampF(camPos.x, box.bounds.min.x, box.bounds.max.x),
+                             ClampF(camPos.y, box.bounds.min.y, box.bounds.max.y),
+                             ClampF(camPos.z, box.bounds.min.z, box.bounds.max.z)};
+                float cullD = forShadow ? 190.0f : (state == AppState::Menu ? 900.0f : 420.0f);
+                if (LengthSq(camPos - closest) > cullD * cullD) continue;
+            }
             if (useReal) {
                 Color tint{static_cast<uint8_t>(std::min(255, box.r + 30)),
                            static_cast<uint8_t>(std::min(255, box.g + 32)),
@@ -2732,7 +2846,9 @@ void main()
                 PlayerEnt &e = kv.second;
                 if (e.id == localId || !e.alive) continue;
                 Vec3 feet = e.renderPos;
-                if (!forShadow && Length(feet - camPos) > 90.0f) continue;
+                const float entCull = forShadow ? 190.0f : 240.0f;
+                if (Length(feet - camPos) > entCull) continue;
+                if (!isHost && !e.posKnown) continue; // not streamed to us yet (interest culling)
                 float yaw = e.renderYaw;
                 Vec3 fwd{std::sin(yaw), 0.0f, -std::cos(yaw)};
                 Vec3 right = RightFromYaw(yaw);
@@ -2744,7 +2860,7 @@ void main()
                 if (!shadowsReady && !forShadow) {
                     RayHit ground = RaycastMap(map, feet + Vec3{0, 1.5f, 0}, {0, -1, 0}, 6.0f);
                     float shadowY = ground.hit ? ground.point.y : feet.y;
-                    DrawCube({feet.x, shadowY + 0.02f, feet.z}, 0.95f, 0.03f, 0.95f,
+                    DrawCube({feet.x, shadowY + 0.045f, feet.z}, 0.95f, 0.03f, 0.95f,
                              Color{20, 22, 26, 110});
                 }
 
@@ -2766,9 +2882,9 @@ void main()
                     DrawBoxOriented(torsoC - fwd * 0.25f, yaw, 0.0f, {0.44f, torsoH * 0.62f, 0.16f}, kit);
                     DrawBoxOriented(headC + Vec3{0, 0.15f, 0}, yaw, 0.0f, {0.4f, 0.18f, 0.4f},
                                     Color{58, 64, 54, 255});
-                    DrawBoxOriented(feet + Vec3{0, 0.06f, 0} + right * 0.16f + fwd * swing, yaw, 0.0f,
+                    DrawBoxOriented(feet + Vec3{0, 0.075f, 0} + right * 0.16f + fwd * swing, yaw, 0.0f,
                                     {0.24f, 0.12f, 0.32f}, Color{40, 36, 32, 255});
-                    DrawBoxOriented(feet + Vec3{0, 0.06f, 0} - right * 0.16f - fwd * swing, yaw, 0.0f,
+                    DrawBoxOriented(feet + Vec3{0, 0.075f, 0} - right * 0.16f - fwd * swing, yaw, 0.0f,
                                     {0.24f, 0.12f, 0.32f}, Color{40, 36, 32, 255});
                 } else {
                     DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
@@ -2823,12 +2939,11 @@ void main()
         Matrix lightViewProj{};
         if (shadowsReady) {
             Camera3D lightCam{};
-            lightCam.position = ToRay(Vec3{-lightDirV.x * 85.0f, -lightDirV.y * 85.0f,
-                                           -lightDirV.z * 85.0f});
-            lightCam.target = {0, 0, 0};
+            lightCam.position = ToRay(camPos - lightDirV * 95.0f);
+            lightCam.target = ToRay(camPos);
             lightCam.up = {0, 1, 0};
             lightCam.projection = CAMERA_ORTHOGRAPHIC;
-            lightCam.fovy = 115.0f;
+            lightCam.fovy = 190.0f;
             BeginTextureMode(shadowMapRT);
             ClearBackground(WHITE);
             BeginMode3D(lightCam);
@@ -3070,6 +3185,7 @@ void main()
             for (auto &kv : ents) {
                 PlayerEnt &e = kv.second;
                 if (e.id == localId || !e.alive) continue;
+                if (!isHost && !e.posKnown) continue;
                 Vec3 headPos = e.renderPos + Vec3{0, e.body.crouch ? 1.75f : 2.15f, 0};
                 float dist = Length(e.renderPos - camPos);
                 if (dist > 55.0f) continue;
@@ -3261,7 +3377,7 @@ void main()
                 DrawRectangleLines(static_cast<int>(mx), static_cast<int>(my), static_cast<int>(ms),
                                    static_cast<int>(ms), Color{140, 155, 180, 200});
                 for (const MapBox &box : map.boxes) {
-                    if (box.kind == BoxKind::Wall) continue;
+                    if (box.kind == BoxKind::Wall || box.kind == BoxKind::Tree) continue;
                     Vec3 c{(box.bounds.min.x + box.bounds.max.x) * 0.5f, 0,
                            (box.bounds.min.z + box.bounds.max.z) * 0.5f};
                     Vector2 p = MapToMini(c);
@@ -3274,6 +3390,7 @@ void main()
                 for (auto &kv : ents) {
                     PlayerEnt &e = kv.second;
                     if (!e.alive) continue;
+                    if (!isHost && !e.posKnown && e.id != localId) continue;
                     Vec3 p3 = e.id == localId ? localBody.pos : e.renderPos;
                     Vector2 p = MapToMini(p3);
                     if (e.id == localId) {
@@ -3372,7 +3489,9 @@ void main()
 
             // Scoreboard (Tab).
             if (IsKeyDown(KEY_TAB)) {
-                float pw = 460, ph = 90 + ents.size() * 26.0f;
+                int shownRows = std::min<int>(static_cast<int>(ents.size()),
+                                              std::max(1, static_cast<int>((sh - 170.0f) / 26.0f)));
+                float pw = 460, ph = 90 + static_cast<float>(shownRows) * 26.0f;
                 float px = cx - pw * 0.5f, py = sh * 0.5f - ph * 0.5f - 30;
                 DrawRectangle(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
                               static_cast<int>(ph), Color{12, 15, 20, 232});
@@ -3394,7 +3513,9 @@ void main()
                     return a->deaths < b->deaths;
                 });
                 float ry = py + 78;
+                int shownCount = 0;
                 for (PlayerEnt *e : rows) {
+                    if (shownCount++ >= shownRows) break; // panel-height cap (1024 bots)
                     if (e->id == localId)
                         DrawRectangle(static_cast<int>(px + 8), static_cast<int>(ry - 3),
                                       static_cast<int>(pw - 16), 24, Color{70, 90, 130, 120});
