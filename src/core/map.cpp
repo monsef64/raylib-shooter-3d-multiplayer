@@ -102,10 +102,10 @@ GameMap BuildCityMap() {
     AddBox(m, -H, 0, 2, -4, 7, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
     AddBox(m, H, 0, 2, -4, 7, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
     // Beach tier (top 0.26, buried) on the central island rim only.
-    AddDecorAt(m, 0, -504, 1020, -0.02f, 0.28f, 14, 192, 177, 132);
-    AddDecorAt(m, 0, 504, 1020, -0.02f, 0.28f, 14, 192, 177, 132);
-    AddDecorAt(m, -504, 0, 14, -0.02f, 0.28f, 1020, 192, 177, 132);
-    AddDecorAt(m, 504, 0, 14, -0.02f, 0.28f, 1020, 192, 177, 132);
+    AddDecorAt(m, 0, -504, 1020, -0.02f, 0.46f, 14, 192, 177, 132);
+    AddDecorAt(m, 0, 504, 1020, -0.02f, 0.46f, 14, 192, 177, 132);
+    AddDecorAt(m, -504, 0, 14, -0.02f, 0.46f, 1020, 192, 177, 132);
+    AddDecorAt(m, 504, 0, 14, -0.02f, 0.46f, 1020, 192, 177, 132);
 
     // ---- Central town-square platform (kept from the classic BLOCKYARD) ----
     AddBox(m, 0, 0, 10, 0, 1.5f, 10, BoxKind::Platform, 138, 142, 148);
@@ -341,10 +341,10 @@ GameMap BuildCityMap() {
 
     // ---- Roads & fields (visual decor slabs) -------------------------------
     auto roadV = [&](float x, float z0, float z1) {
-        AddDecorAt(m, x, (z0 + z1) * 0.5f, 10, -0.09f, 0.24f, z1 - z0, 72, 74, 80); // top 0.15
+        AddDecorAt(m, x, (z0 + z1) * 0.5f, 10, -0.09f, 0.36f, z1 - z0, 72, 74, 80); // top 0.27 (raised: anti z-fight)
     };
     auto roadH = [&](float z, float x0, float x1) {
-        AddDecorAt(m, (x0 + x1) * 0.5f, z, x1 - x0, -0.04f, 0.24f, 10, 72, 74, 80); // top 0.20
+        AddDecorAt(m, (x0 + x1) * 0.5f, z, x1 - x0, -0.04f, 0.42f, 10, 72, 74, 80); // top 0.38 (raised: anti z-fight)
     };
     roadV(0, -512, 512);
     roadH(0, -512, -6); roadH(0, 6, 512); // abut the vertical road (no coplanar overlap)
@@ -361,7 +361,7 @@ GameMap BuildCityMap() {
     roadH(90, 150, 500);                                // to Farm
     roadV(-300, 60, 282);                               // to Prison
     auto field = [&](float cx, float cz, float w, float d, uint8_t r, uint8_t g, uint8_t b) {
-        AddDecorAt(m, cx, cz, w, -0.14f, 0.22f, d, r, g, b); // top 0.08, buried bottom
+        AddDecorAt(m, cx, cz, w, -0.14f, 0.34f, d, r, g, b); // top 0.20, buried bottom (raised: anti z-fight)
     };
     field(150, -140, 90, 50, 168, 158, 92);   // wheat
     field(-140, 120, 110, 60, 96, 134, 72);   // pasture
