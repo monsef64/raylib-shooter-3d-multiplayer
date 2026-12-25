@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 namespace rc {
 namespace {
@@ -16,31 +17,46 @@ void AddBox(GameMap &m, float cx, float cz, float sizeX, float baseY, float size
     m.boxes.push_back(box);
 }
 
-void AddDecor(GameMap &m, float cx, float cz, float sx, float sy, float sz,
-              uint8_t r, uint8_t g, uint8_t b) {
+void AddDecorAt(GameMap &m, float cx, float cz, float sx, float baseY, float sy, float sz,
+                uint8_t r, uint8_t g, uint8_t b) {
     MapBox box;
-    box.bounds.min = {cx - sx * 0.5f, 0.0f, cz - sz * 0.5f};
-    box.bounds.max = {cx + sx * 0.5f, sy, cz + sz * 0.5f};
+    box.bounds.min = {cx - sx * 0.5f, baseY, cz - sz * 0.5f};
+    box.bounds.max = {cx + sx * 0.5f, baseY + sy, cz + sz * 0.5f};
     box.kind = BoxKind::Concrete;
     box.r = r; box.g = g; box.b = b;
     m.decor.push_back(box);
 }
 
+
 } // namespace
 
 GameMap BuildBlockyardMap() {
     GameMap m;
-    const float H = m.halfSize; // 32
+    const float H = m.halfSize; // 512 -> 1024 m island, Erangel-style
+    std::mt19937 rng(20241224u);
+    auto rr = [&](float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        return d(rng);
+    };
 
-    // ---- Perimeter walls (height 5) -------------------------------------
-    const uint8_t WR = 105, WG = 112, WB = 120;
-    AddBox(m, 0, -H, 2 * H + 2, 0, 5, 1.5f, BoxKind::Wall, WR, WG, WB); // north
-    AddBox(m, 0, H, 2 * H + 2, 0, 5, 1.5f, BoxKind::Wall, WR, WG, WB);  // south
-    AddBox(m, -H, 0, 1.5f, 0, 5, 2 * H + 2, BoxKind::Wall, WR, WG, WB); // west
-    AddBox(m, H, 0, 1.5f, 0, 5, 2 * H + 2, BoxKind::Wall, WR, WG, WB);   // east
+    // ---- Spawn points (16, spread over the island) -------------------------
+    m.spawns = {{-450, 0, 350}, {450, 0, -350}, {-450, 0, -350}, {450, 0, 350},
+                {0, 0, -470}, {0, 0, 470}, {-470, 0, 0}, {470, 0, 0},
+                {-120, 0, -430}, {180, 0, 430}, {-420, 0, 120}, {420, 0, -120},
+                {-60, 0, 300}, {90, 0, -300}, {300, 0, 300}, {-300, 0, -300}};
 
-    // ---- Central raised platform with 0.5m stairs ------------------------
-    // Platform top at y=1.5; steps of 0.5 on each side (auto-step/walkable).
+    // ---- Island boundary: rocky seawall colliders + sandy beach decor ------
+    const uint8_t WR = 100, WG = 105, WB = 112;
+    AddBox(m, 0, -H, 2 * H + 2, 0, 3, 2, BoxKind::Wall, WR, WG, WB);
+    AddBox(m, 0, H, 2 * H + 2, 0, 3, 2, BoxKind::Wall, WR, WG, WB);
+    AddBox(m, -H, 0, 2, 0, 3, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
+    AddBox(m, H, 0, 2, 0, 3, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
+    AddDecorAt(m, 0, -(H - 8), 2 * H - 4, 0.015f, 0.06f, 14, 192, 177, 132);
+    AddDecorAt(m, 0, H - 8, 2 * H - 4, 0.015f, 0.06f, 14, 192, 177, 132);
+    AddDecorAt(m, -(H - 8), 0, 14, 0.015f, 0.06f, 2 * H - 4, 192, 177, 132);
+    AddDecorAt(m, H - 8, 0, 14, 0.015f, 0.06f, 2 * H - 4, 192, 177, 132);
+
+    // ---- Central town-square platform (kept from the classic BLOCKYARD) ----
     AddBox(m, 0, 0, 10, 0, 1.5f, 10, BoxKind::Platform, 138, 142, 148);
     for (int s = -1; s <= 1; s += 2) {
         AddBox(m, 0, s * 5.75f, 4, 0, 1.0f, 1.5f, BoxKind::Platform, 130, 134, 140);
@@ -48,62 +64,257 @@ GameMap BuildBlockyardMap() {
         AddBox(m, s * 5.75f, 0, 1.5f, 0, 1.0f, 4, BoxKind::Platform, 130, 134, 140);
         AddBox(m, s * 7.0f, 0, 1.0f, 0, 0.5f, 4, BoxKind::Platform, 126, 130, 136);
     }
-    // One crate + one barrier on top of the platform.
     AddBox(m, -2.5f, -2.5f, 2, 1.5f, 2, 2, BoxKind::Crate, 176, 138, 84);
     AddBox(m, 3, 2.5f, 3, 1.5f, 1.15f, 0.8f, BoxKind::Barrier, 96, 120, 140);
 
-    // ---- Crate stacks (1m cubes; pairs are jumpable cover) ---------------
-    const uint8_t CR = 182, CG = 144, CB = 90;
-    auto crate = [&](float x, float z, float baseY) {
-        AddBox(m, x, z, 2, baseY, 2, 2, BoxKind::Crate, CR, CG, CB);
+    // ---- Wall segment helpers (houses with doors/windows) ------------------
+    auto segX = [&](float x0, float x1, float z, float y0, float y1,
+                    uint8_t r, uint8_t g, uint8_t b, BoxKind kind) {
+        AddBox(m, (x0 + x1) * 0.5f, z, x1 - x0, y0, y1 - y0, 0.3f, kind, r, g, b);
     };
-    crate(-14, -12, 0); crate(-14, -12, 2);          // tall stack NW
-    crate(-11.8f, -12, 0);                            // neighbour
-    crate(14, 12, 0); crate(14, 12, 2);
-    crate(11.8f, 12, 0);
-    crate(-16, 14, 0); crate(-16, 14, 2);             // SW stack
-    crate(16, -14, 0); crate(16, -14, 2);             // NE stack
-    crate(-6, -16, 0); crate(8, 18, 0);               // singletons
-    crate(-20, -4, 0); crate(20, 5, 0);
-    crate(-9, 9, 0); crate(9, -9, 0);                 // inner singles
-    crate(-4, -20, 0); crate(4, 20, 0);
+    auto segZ = [&](float z0, float z1, float x, float y0, float y1,
+                    uint8_t r, uint8_t g, uint8_t b, BoxKind kind) {
+        AddBox(m, x, (z0 + z1) * 0.5f, 0.3f, y0, y1 - y0, z1 - z0, kind, r, g, b);
+    };
+    auto windowWallX = [&](float cx, float z, float len, uint8_t r, uint8_t g, uint8_t b) {
+        segX(cx - len * 0.5f, cx + len * 0.5f, z, 0.0f, 1.0f, r, g, b, BoxKind::Concrete);
+        segX(cx - len * 0.5f, cx + len * 0.5f, z, 1.9f, 3.0f, r, g, b, BoxKind::Concrete);
+        segX(cx - len * 0.5f, cx - len * 0.5f + 1.0f, z, 1.0f, 1.9f, r, g, b, BoxKind::Concrete);
+        segX(cx - 0.5f, cx + 0.5f, z, 1.0f, 1.9f, r, g, b, BoxKind::Concrete);
+        segX(cx + len * 0.5f - 1.0f, cx + len * 0.5f, z, 1.0f, 1.9f, r, g, b, BoxKind::Concrete);
+    };
+    auto windowWallZ = [&](float x, float cz, float len, uint8_t r, uint8_t g, uint8_t b) {
+        segZ(cz - len * 0.5f, cz + len * 0.5f, x, 0.0f, 1.0f, r, g, b, BoxKind::Concrete);
+        segZ(cz - len * 0.5f, cz + len * 0.5f, x, 1.9f, 3.0f, r, g, b, BoxKind::Concrete);
+        segZ(cz - len * 0.5f, cz - len * 0.5f + 1.0f, x, 1.0f, 1.9f, r, g, b, BoxKind::Concrete);
+        segZ(cz - 0.5f, cz + 0.5f, x, 1.0f, 1.9f, r, g, b, BoxKind::Concrete);
+        segZ(cz + len * 0.5f - 1.0f, cz + len * 0.5f, x, 1.0f, 1.9f, r, g, b, BoxKind::Concrete);
+    };
+    auto doorWallX = [&](float cx, float z, float len, const std::vector<float> &gaps,
+                         uint8_t r, uint8_t g, uint8_t b) {
+        float cur = cx - len * 0.5f;
+        float end = cx + len * 0.5f;
+        for (float gap : gaps) {
+            float gc = cx + gap;
+            if (gc - 0.7f > cur) segX(cur, gc - 0.7f, z, 0.0f, 2.3f, r, g, b, BoxKind::Concrete);
+            segX(gc - 0.7f, gc + 0.7f, z, 2.3f, 3.0f, r, g, b, BoxKind::Concrete); // lintel
+            cur = gc + 0.7f;
+        }
+        if (end > cur) segX(cur, end, z, 0.0f, 2.3f, r, g, b, BoxKind::Concrete);
+    };
+    auto doorWallZ = [&](float x, float cz, float len, const std::vector<float> &gaps,
+                         uint8_t r, uint8_t g, uint8_t b) {
+        float cur = cz - len * 0.5f;
+        float end = cz + len * 0.5f;
+        for (float gap : gaps) {
+            float gc = cz + gap;
+            if (gc - 0.7f > cur) segZ(cur, gc - 0.7f, x, 0.0f, 2.3f, r, g, b, BoxKind::Concrete);
+            segZ(gc - 0.7f, gc + 0.7f, x, 2.3f, 3.0f, r, g, b, BoxKind::Concrete);
+            cur = gc + 0.7f;
+        }
+        if (end > cur) segZ(cur, end, x, 0.0f, 2.3f, r, g, b, BoxKind::Concrete);
+    };
 
-    // ---- Chest-high barriers (1.15m, crouch = full cover) ----------------
-    const uint8_t BR = 100, BG = 122, BB = 142;
-    AddBox(m, -12, -22, 6, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, 12, 22, 6, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, -22, 10, 0.8f, 0, 1.15f, 6, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, 22, -10, 0.8f, 0, 1.15f, 6, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, 0, -13, 5, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, 0, 13, 5, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, -13, 0, 0.8f, 0, 1.15f, 5, BoxKind::Barrier, BR, BG, BB);
-    AddBox(m, 13, 0, 0.8f, 0, 1.15f, 5, BoxKind::Barrier, BR, BG, BB);
+    auto addHouse = [&](float cx, float cz, float w, float d, int doorSide,
+                        uint8_t r, uint8_t g, uint8_t b, uint8_t rr_, uint8_t rg, uint8_t rb) {
+        float zn = cz - d * 0.5f, zs = cz + d * 0.5f;
+        float xw = cx - w * 0.5f, xe = cx + w * 0.5f;
+        if (doorSide == 0) doorWallX(cx, zn, w, {0.0f}, r, g, b); else windowWallX(cx, zn, w, r, g, b);
+        if (doorSide == 1) doorWallX(cx, zs, w, {0.0f}, r, g, b); else windowWallX(cx, zs, w, r, g, b);
+        if (doorSide == 2) doorWallZ(xw, cz, d, {0.0f}, r, g, b); else windowWallZ(xw, cz, d, r, g, b);
+        if (doorSide == 3) doorWallZ(xe, cz, d, {0.0f}, r, g, b); else windowWallZ(xe, cz, d, r, g, b);
+        AddDecorAt(m, cx, cz, w + 1.2f, 3.05f, 0.35f, d + 1.2f, rr_, rg, rb); // roof slab (visual)
+        if (rng() % 3 == 0)
+            AddBox(m, cx - w * 0.22f, cz + d * 0.18f, 1.4f, 0, 1.8f, 1.4f, BoxKind::Crate, 176, 138, 84);
+    };
 
-    // ---- Concrete pillars / blocks (2x3x2, solid mid cover) --------------
-    const uint8_t PR = 150, PG = 152, PB = 156;
-    AddBox(m, -18, -18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
-    AddBox(m, 18, 18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
-    AddBox(m, 18, -18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
-    AddBox(m, -18, 18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
-    AddBox(m, -7, -7, 3, 0, 2.2f, 3, BoxKind::Concrete, 144, 146, 150);
-    AddBox(m, 7, 7, 3, 0, 2.2f, 3, BoxKind::Concrete, 144, 146, 150);
-    AddBox(m, 7, -18, 4, 0, 1.6f, 2, BoxKind::Concrete, PR, PG, PB);
-    AddBox(m, -7, 18, 4, 0, 1.6f, 2, BoxKind::Concrete, PR, PG, PB);
+    // Scatter rejection shared by towns/trees/rocks (keeps spawns & square clear).
+    struct Zone { float x, z, r; };
+    const std::vector<Zone> townZones = {{0, -120, 112}, {190, -260, 98}, {-260, -180, 92},
+                                         {60, 330, 98}, {-300, 240, 78}, {270, 90, 72}};
+    const std::vector<Zone> hillZones = {{-360, -360, 60}, {380, -60, 55}, {140, -430, 48}};
+    auto nearSpawn = [&](float x, float z, float rad) {
+        for (const Vec3 &sp : m.spawns)
+            if (std::hypot(x - sp.x, z - sp.z) < rad) return true;
+        return false;
+    };
+    auto spotClear = [&](float x, float z, float spawnRad, float roadHalf) {
+        if (std::abs(x) > H - 16 || std::abs(z) > H - 16) return false;
+        if (std::hypot(x, z) < 48) return false; // town square
+        if (nearSpawn(x, z, spawnRad)) return false;
+        if (std::abs(x) < roadHalf || std::abs(z) < roadHalf) return false; // main roads
+        for (const Zone &zn : townZones)
+            if (std::hypot(x - zn.x, z - zn.z) < zn.r) return false;
+        for (const Zone &zn : hillZones)
+            if (std::hypot(x - zn.x, z - zn.z) < zn.r) return false;
+        return true;
+    };
 
-    // ---- Spawn points (8, well inside the walls) --------------------------
-    m.spawns = {{0, 0, -27}, {0, 0, 27}, {-27, 0, 0}, {27, 0, 0},
-                {-24, 0, -24}, {24, 0, -24}, {-24, 0, 24}, {24, 0, 24}};
+    auto addTown = [&](float cx, float cz, int count, float spread) {
+        std::vector<std::pair<float, float>> placed;
+        const uint8_t wallCols[4][3] = {{172, 162, 142}, {152, 142, 130}, {142, 152, 162}, {166, 152, 132}};
+        const uint8_t roofCols[3][3] = {{128, 74, 62}, {96, 92, 98}, {116, 84, 62}};
+        for (int tries = 0; tries < count * 60 && static_cast<int>(placed.size()) < count; tries++) {
+            float gx = static_cast<float>(static_cast<int>(rng() % 9) - 4) * spread * 0.22f;
+            float gz = static_cast<float>(static_cast<int>(rng() % 9) - 4) * spread * 0.22f;
+            float px = cx + gx + rr(-4.0f, 4.0f);
+            float pz = cz + gz + rr(-4.0f, 4.0f);
+            if (std::hypot(px, pz) < 48 || nearSpawn(px, pz, 26)) continue;
+            bool clash = false;
+            for (auto &q : placed)
+                if (std::hypot(px - q.first, pz - q.second) < 20) { clash = true; break; }
+            if (clash) continue;
+            float w = 8.0f + static_cast<float>(rng() % 5);
+            float d = 8.0f + static_cast<float>(rng() % 5);
+            if (rng() % 2) std::swap(w, d);
+            const uint8_t *wc = wallCols[rng() % 4];
+            const uint8_t *rc = roofCols[rng() % 3];
+            addHouse(px, pz, w, d, static_cast<int>(rng() % 4), wc[0], wc[1], wc[2], rc[0], rc[1], rc[2]);
+            placed.push_back({px, pz});
+        }
+    };
 
-    // ---- Distant skyline decor (outside the walls, no collision) ----------
-    AddDecor(m, -70, -90, 26, 34, 18, 84, 96, 110);
-    AddDecor(m, -20, -110, 34, 48, 20, 76, 88, 102);
-    AddDecor(m, 45, -95, 22, 28, 16, 90, 100, 114);
-    AddDecor(m, 95, -40, 20, 40, 24, 80, 92, 106);
-    AddDecor(m, 110, 30, 28, 30, 18, 86, 98, 110);
-    AddDecor(m, 60, 105, 36, 44, 20, 78, 90, 104);
-    AddDecor(m, -15, 115, 24, 26, 16, 88, 100, 114);
-    AddDecor(m, -85, 70, 22, 38, 20, 82, 94, 108);
-    AddDecor(m, -105, -15, 18, 24, 30, 90, 102, 112);
+    // ---- Towns -------------------------------------------------------------
+    addTown(0, -120, 12, 90);      // Pochinki-style main town (north of square)
+    addTown(190, -260, 10, 80);    // Yasnaya-style NE town
+    addTown(-260, -180, 6, 70);    // Georgopol-style west town
+    addTown(60, 330, 8, 75);       // Military-style south town
+    addTown(-300, 240, 3, 45);     // prison village (inside walls below)
+
+    // Georgopol container yard: stacked rusty boxes in rows.
+    {
+        const uint8_t contCols[4][3] = {{168, 84, 64}, {70, 110, 150}, {84, 140, 96}, {170, 140, 70}};
+        for (int i = 0; i < 24; i++) {
+            float px = -336.0f + static_cast<float>(i % 6) * 14.0f;
+            float pz = -252.0f + static_cast<float>(i / 6) * 17.0f;
+            const uint8_t *c = contCols[i % 4];
+            AddBox(m, px, pz, 12, 0, 2.6f, 2.6f, BoxKind::Crate, c[0], c[1], c[2]);
+            if (i % 3 == 0) AddBox(m, px, pz, 12, 2.6f, 2.6f, 2.6f, BoxKind::Crate, c[0], c[1], c[2]);
+        }
+    }
+
+    // Military barracks: long buildings with three doors per long side.
+    addHouse(28, 312, 26, 9, 1, 138, 142, 130, 92, 96, 92);
+    {
+        doorWallX(112, 318, 26, {-8.0f, 0.0f, 8.0f}, 138, 142, 130);
+        doorWallX(112, 336, 26, {-8.0f, 0.0f, 8.0f}, 138, 142, 130);
+        windowWallZ(112 - 13, 327, 18, 138, 142, 130);
+        windowWallZ(112 + 13, 327, 18, 138, 142, 130);
+        AddDecorAt(m, 112, 327, 27.2f, 3.05f, 0.35f, 19.2f, 92, 96, 92);
+    }
+
+    // Prison: walled compound with gate, corner watchtowers, houses inside.
+    {
+        const float cx = -300, cz = 240, half = 42;
+        AddBox(m, cx, cz - half, 2 * half, 0, 4, 0.6f, BoxKind::Concrete, 130, 132, 136);
+        AddBox(m, cx - half - 12, cz + half, 60, 0, 4, 0.6f, BoxKind::Concrete, 130, 132, 136);
+        AddBox(m, cx + half + 12, cz + half, 60, 0, 4, 0.6f, BoxKind::Concrete, 130, 132, 136);
+        AddBox(m, cx - half, cz, 0.6f, 0, 4, 2 * half, BoxKind::Concrete, 130, 132, 136);
+        AddBox(m, cx + half, cz, 0.6f, 0, 4, 2 * half, BoxKind::Concrete, 130, 132, 136);
+        const float corners[4][2] = {{-half, -half}, {half, -half}, {-half, half}, {half, half}};
+        for (auto &cn : corners) {
+            AddBox(m, cx + cn[0], cz + cn[1], 5, 0, 12, 5, BoxKind::Concrete, 120, 122, 126);
+            AddBox(m, cx + cn[0], cz + cn[1], 7, 12, 0.6f, 7, BoxKind::Platform, 110, 112, 116);
+        }
+        addHouse(cx - 18, cz - 14, 10, 9, 1, 158, 150, 138, 120, 70, 60);
+        addHouse(cx + 16, cz + 10, 11, 9, 0, 150, 144, 140, 96, 92, 98);
+        addHouse(cx - 6, cz + 24, 9, 8, 0, 166, 156, 140, 116, 84, 62);
+    }
+
+    // Farm: big barn + silo.
+    AddBox(m, 270, 90, 14, 0, 5, 9, BoxKind::Crate, 150, 110, 76);
+    AddDecorAt(m, 270, 90, 15.5f, 5.05f, 0.4f, 10.5f, 110, 74, 60);
+    AddBox(m, 288, 80, 3, 0, 10, 3, BoxKind::Concrete, 160, 162, 166);
+    AddBox(m, 288, 80, 3.6f, 10, 1.2f, 3.6f, BoxKind::Concrete, 130, 132, 136);
+
+    // Stepped hills (0.55 m ledges: auto-steppable, sniper perches on top).
+    auto addHill = [&](float cx, float cz, float base) {
+        for (int lvl = 0; lvl < 8; lvl++) {
+            float size = base - static_cast<float>(lvl) * 11.0f;
+            float hgt = static_cast<float>(lvl + 1) * 0.55f;
+            uint8_t shade = static_cast<uint8_t>(120 - lvl * 5);
+            AddBox(m, cx, cz, size, 0, hgt, size, BoxKind::Platform, shade,
+                   static_cast<uint8_t>(shade + 12), shade);
+        }
+    };
+    addHill(-360, -360, 92);
+    addHill(380, -60, 80);
+    addHill(140, -430, 70);
+
+    // ---- Forest, rocks, hay bales (seeded scatter, kept off roads/spawns) --
+    {
+        int trees = 0;
+        for (int tries = 0; tries < 6000 && trees < 150; tries++) {
+            float px = rr(-(H - 24), H - 24), pz = rr(-(H - 24), H - 24);
+            if (!spotClear(px, pz, 20, 10)) continue;
+            AddBox(m, px, pz, 0.5f, 0, 3, 0.5f, BoxKind::Tree, 104, 80, 56);
+            uint8_t gshade = static_cast<uint8_t>(86 + rng() % 40);
+            AddDecorAt(m, px, pz, 3.4f, 2.7f, 2.2f, 3.4f, static_cast<uint8_t>(gshade * 0.6f), gshade, 52);
+            trees++;
+        }
+        int rocks = 0;
+        for (int tries = 0; tries < 3000 && rocks < 60; tries++) {
+            float px = rr(-(H - 24), H - 24), pz = rr(-(H - 24), H - 24);
+            if (!spotClear(px, pz, 16, 10)) continue;
+            float sz = 1.2f + static_cast<float>(rng() % 28) / 10.0f;
+            float ht = 0.8f + static_cast<float>(rng() % 18) / 10.0f;
+            AddBox(m, px, pz, sz, 0, ht, sz * 0.8f, BoxKind::Concrete, 116, 118, 122);
+            rocks++;
+        }
+        for (int gx = 0; gx < 6; gx++) {
+            for (int gz = 0; gz < 6; gz++) {
+                float px = 215.0f + gx * 38.0f + rr(-9.0f, 9.0f);
+                float pz = 35.0f + gz * 36.0f + rr(-9.0f, 9.0f);
+                if (nearSpawn(px, pz, 16)) continue;
+                AddBox(m, px, pz, 1.3f, 0, 1.3f, 1.3f, BoxKind::Barrier, 196, 172, 96);
+            }
+        }
+    }
+
+    // ---- Roads & fields (visual decor slabs) -------------------------------
+    auto roadV = [&](float x, float z0, float z1) {
+        AddDecorAt(m, x, (z0 + z1) * 0.5f, 10, 0.02f, 0.05f, z1 - z0, 72, 74, 80);
+    };
+    auto roadH = [&](float z, float x0, float x1) {
+        AddDecorAt(m, (x0 + x1) * 0.5f, z, x1 - x0, 0.028f, 0.05f, 10, 72, 74, 80);
+    };
+    roadV(0, -H, H);
+    roadH(0, -H, -6); roadH(0, 6, H); // abut the vertical road (no coplanar overlap)
+    roadH(-180, -500, 0); roadV(-260, -500, -180);      // to Georgopol
+    roadH(-260, 0, 500); roadV(190, -500, -260);        // to Yasnaya
+    roadV(60, 200, 500); roadH(330, -100, 400);         // to Military
+    roadH(90, 150, 500);                                // to Farm
+    roadV(-300, 60, 282);                               // to Prison
+    auto field = [&](float cx, float cz, float w, float d, uint8_t r, uint8_t g, uint8_t b) {
+        AddDecorAt(m, cx, cz, w, 0.02f, 0.04f, d, r, g, b);
+    };
+    field(150, -140, 90, 50, 168, 158, 92);   // wheat
+    field(-140, 120, 110, 60, 96, 134, 72);   // pasture
+    field(320, 220, 120, 70, 158, 148, 86);
+    field(-380, -60, 100, 60, 104, 140, 78);
+    field(85, 180, 90, 50, 162, 152, 90);
+    field(-90, -330, 100, 55, 100, 136, 74);
+
+    // A few classic crate stacks / barriers for mid-field cover near the square.
+    auto crateStack = [&](float x, float z) {
+        AddBox(m, x, z, 2, 0, 2, 2, BoxKind::Crate, 182, 144, 90);
+        AddBox(m, x, z, 2, 2, 2, 2, BoxKind::Crate, 182, 144, 90);
+    };
+    crateStack(-34, 34); crateStack(36, -30); crateStack(-44, -26); crateStack(30, 44);
+    AddBox(m, -26, 8, 6, 0, 1.15f, 0.8f, BoxKind::Barrier, 100, 122, 142);
+    AddBox(m, 24, -10, 0.8f, 0, 1.15f, 6, BoxKind::Barrier, 100, 122, 142);
+    AddBox(m, -16, -18, 2, 0, 3, 2, BoxKind::Concrete, 150, 152, 156);
+    AddBox(m, 18, 20, 2, 0, 3, 2, BoxKind::Concrete, 150, 152, 156);
+
+    // ---- Spatial grid over collidable boxes -------------------------------
+    for (int i = 0; i < static_cast<int>(m.boxes.size()); i++) {
+        const Aabb &b = m.boxes[static_cast<size_t>(i)].bounds;
+        int x0 = BoxGridCellOf(b.min.x), x1 = BoxGridCellOf(b.max.x);
+        int z0 = BoxGridCellOf(b.min.z), z1 = BoxGridCellOf(b.max.z);
+        for (int cx = x0; cx <= x1; cx++)
+            for (int cz = z0; cz <= z1; cz++)
+                m.boxGrid[BoxGridKey(cx, cz)].push_back(i);
+    }
 
     return m;
 }

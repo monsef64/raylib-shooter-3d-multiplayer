@@ -12,7 +12,9 @@
 namespace rc {
 
 inline constexpr uint32_t kProtocolVersion = 2;
-inline constexpr uint32_t kMaxPlayers = 12;
+inline constexpr uint32_t kMaxPlayers = 12;  // simultaneous real players (host + clients)
+inline constexpr uint32_t kMaxBots = 1024;    // host-simulated bots (not counted above)
+inline constexpr uint32_t kBotIdBase = 1000000u; // bot ids are kBotIdBase + slot
 inline constexpr uint32_t kBaseDamage = 25;
 inline constexpr uint32_t kHeadshotDamage = 55;
 inline constexpr float kShotRange = 200.0f;

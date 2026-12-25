@@ -169,14 +169,14 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
         DrawTextField(state, {x, y + 26, w, 36}, state.serverName, sizeof(state.serverName),
                       FIELD_SERVER_NAME);
         y += 84;
-        GuiLabel({x, y, w, 24}, "Bots (0-5) - use the arrow buttons");
+        GuiLabel({x, y, w, 24}, "Bots (0-1024) - arrows, or console: addbot 1024");
         int botsBefore = state.bots;
-        GuiSpinner({x, y + 26, w, 36}, "", &state.bots, 0, 5, false);
+        GuiSpinner({x, y + 26, w, 36}, "", &state.bots, 0, 1024, false);
         if (state.bots != botsBefore) settings.bots = state.bots;
         y += 84;
         char info[128];
-        std::snprintf(info, sizeof(info), "Map: BLOCKYARD   Max players: %u   Backend: %s",
-                      static_cast<unsigned>(kMaxPlayers), ctx.backendName.c_str());
+        std::snprintf(info, sizeof(info), "Map: %s   Max players: %u   Backend: %s",
+                      GameMap::kName, static_cast<unsigned>(kMaxPlayers), ctx.backendName.c_str());
         GuiLabel({x, y, w, 24}, info);
         y += 30;
         const char *note = ctx.steamActive

@@ -66,8 +66,10 @@ static void TestMath() {
 
 static void TestMap() {
     GameMap map = BuildBlockyardMap();
-    CHECK(map.boxes.size() >= 35);
-    CHECK(map.spawns.size() == 8);
+    CHECK(map.boxes.size() >= 400);
+    CHECK(map.spawns.size() == 16);
+    CHECK(map.halfSize >= 256.0f);          // large island map
+    CHECK(!map.boxGrid.empty());            // spatial index built for physics
     for (const Vec3 &s : map.spawns) {
         CHECK(std::abs(s.x) < map.halfSize && std::abs(s.z) < map.halfSize);
         CHECK(!BodyCollides(map, s, kPlayerHeight));
@@ -79,18 +81,18 @@ static void TestMap() {
     CHECK(ground.boxIndex == -1);
     CHECK_NEAR(ground.t, 5.0f, 1e-4f);
 
-    // Northward ray from centre hits the perimeter wall (inner face z=-31.25).
-    RayHit wall = RaycastMap(map, {0, 2, 0}, {0, 0, -1}, 200.0f);
+    // Northward ray from near the north edge hits the seawall (inner z=-511).
+    RayHit wall = RaycastMap(map, {0, 2, -480}, {0, 0, -1}, 100.0f);
     CHECK(wall.hit);
     CHECK(wall.boxIndex >= 0);
-    CHECK_NEAR(wall.point.z, -31.25f, 0.05f);
+    CHECK_NEAR(wall.point.z, -511.0f, 0.05f);
 
     // Upward ray from the middle hits nothing.
     RayHit sky = RaycastMap(map, {0, 2, 0}, {0, 1, 0}, 50.0f);
     CHECK(!sky.hit);
 
     // PickSpawn prefers the point farthest from enemies.
-    int idx = PickSpawn(map, {{0, 0, -27}});
+    int idx = PickSpawn(map, {map.spawns[0]});
     CHECK(idx != 0);
     CHECK(PickSpawn(map, {}) == 0);
 }
@@ -123,12 +125,12 @@ static void TestPhysics() {
     // Perimeter wall blocks movement.
     {
         PlayerBody b;
-        b.pos = {0, 0, -29.0f};
+        b.pos = {0, 0, -505.0f};
         MoveInput in;
         in.wishDir = {0, 0, -1};
         StepSeconds(b, in, 2.0f, map);
-        CHECK(b.pos.z > -31.25f + kPlayerHalf - 0.05f);
-        CHECK(b.pos.z < -29.5f);
+        CHECK(b.pos.z > -511.0f + kPlayerHalf - 0.05f);
+        CHECK(b.pos.z < -506.0f);
     }
 
     // Jump rises then lands.
@@ -170,7 +172,7 @@ static void TestPhysics() {
     }
 
     // BodyCollides detects a player sunk into the wall.
-    CHECK(BodyCollides(map, {0, 0, -32.0f}, kPlayerHeight));
+    CHECK(BodyCollides(map, {0, 0, -512.0f}, kPlayerHeight));
     CHECK(!BodyCollides(map, {20, 0, -24}, kPlayerHeight));
 }
 
@@ -258,6 +260,8 @@ static void TestProtocol() {
         CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.rockets == 2);
         CHECK(!ParseRocketState(MakeExplosion({0, 0, 0}), rs));
         CHECK(kProtocolVersion == 2);
+        CHECK(kMaxBots == 1024);
+        CHECK(kBotIdBase > 900u && kBotIdBase > kMaxPlayers);
     }
 }
 
@@ -361,11 +365,11 @@ static void TestSettings() {
     // Out-of-range values are clamped on load.
     {
         std::ofstream out("core_test_bad.cfg");
-        out << "volume=9\nbots=99\nmouse_sens=-5\n";
+        out << "volume=9\nbots=99999\nmouse_sens=-5\n";
     }
     Settings clamped;
     CHECK(clamped.Load("core_test_bad.cfg"));
-    CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots <= 5);
+    CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots == 1024);
     std::remove("core_test_bad.cfg");
 }
 
@@ -460,17 +464,47 @@ static void TestBotVision() {
     CHECK_NEAR(CosHalfFov(0.0f), 1.0f, 1e-6f);
 }
 
+// Snap-down: walking down a 0.5 m step must keep `grounded` true every
+// frame (no ground-friction/air-control flicker while descending).
+static void TestSnapDown() {
+    GameMap lm;
+    lm.halfSize = 64.0f;
+    MapBox step;
+    step.bounds.min = {-2, 0, -2};
+    step.bounds.max = {2, 0.5f, 2};
+    step.kind = BoxKind::Platform;
+    step.r = step.g = step.b = 100;
+    lm.boxes.push_back(step);
+    lm.spawns.push_back({0, 0, 0});
+
+    PlayerBody b;
+    b.pos = {-1.5f, 0.5f, 0}; // standing on the step
+    b.grounded = true;
+    MoveInput in;
+    in.wishDir = {-1, 0, 0}; // walk off the step onto the ground
+    bool flickered = false;
+    bool leftStep = false;
+    for (int i = 0; i < 120; i++) {
+        StepBody(b, in, 1.0f / 60.0f, lm);
+        if (b.pos.x < -2.0f) leftStep = true;
+        if (leftStep && !b.grounded) flickered = true;
+    }
+    CHECK(leftStep);
+    CHECK(!flickered); // grounded never dropped while descending the step
+    CHECK_NEAR(b.pos.y, 0.0f, 0.001f);
+}
+
 static void TestNoclip() {
     GameMap map = BuildBlockyardMap();
     // Noclip flies through the perimeter wall and vertically.
     {
         PlayerBody b;
-        b.pos = {0, 0, -28};
+        b.pos = {0, 0, -505};
         b.noclip = true;
         MoveInput in;
         in.wishDir = {0, 0, -1};
         StepSeconds(b, in, 1.0f, map);
-        CHECK(b.pos.z < -33.0f); // through the north wall (inner face z=-31.25)
+        CHECK(b.pos.z < -514.0f); // through the north seawall (inner face z=-511)
         CHECK(!b.grounded);
         in.wishDir = {0, 0, 0};
         in.jump = true;
@@ -484,11 +518,11 @@ static void TestNoclip() {
     // Contrast: without noclip the same move is stopped by the wall.
     {
         PlayerBody b;
-        b.pos = {0, 0, -28};
+        b.pos = {0, 0, -505};
         MoveInput in;
         in.wishDir = {0, 0, -1};
         StepSeconds(b, in, 1.0f, map);
-        CHECK(b.pos.z > -31.3f);
+        CHECK(b.pos.z > -511.3f);
     }
 }
 
@@ -496,6 +530,7 @@ int main() {
     TestMath();
     TestMap();
     TestPhysics();
+    TestSnapDown();
     TestNoclip();
     TestBhop();
     TestWeapons();

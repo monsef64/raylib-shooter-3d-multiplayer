@@ -41,7 +41,17 @@ offline mode with bots so it is always immediately playable.
 - **Bot vision cones** — bots only target enemies inside their 130° field of
   view (plus a point-blank proximity sense) with line of sight, and hunt your
   last seen position briefly. Sneak up behind them safely.
-- **Small cover map (“BLOCKYARD”)** — 64×64 m arena: perimeter walls, crate stacks,
+- **Large island map (“ERANGEL”)** — 1024×1024 m Erangel-style island: five towns
+  (Pochinki-style main town, prison compound with watchtowers, container yard,
+  military barracks, farm with barn/silo), stepped hills, forests, roads, fields
+  and a beach ring — with the classic central platform kept in the middle.
+- **Up to 1024 bots** — the host simulates up to 1024 bots on top of the 12
+  real-player slots. Built to stay fast at that scale: a spatial grid index
+  over static boxes drives physics queries, bot vision scans are staggered
+  and neighbourhood-only (spatial hash) with far bots ticking physics at 1/3
+  rate, rendering culls boxes/entities by distance, the shadow light follows
+  the camera, and state broadcasts are interest-managed per client (260 m
+  radius) instead of sending every entity to everyone.
   chest-high barriers (full cover when crouched), concrete pillars and a raised
   central platform with stairs. 8 spawn points, farthest-from-enemy respawn picks.
 - **Generated shooting sound** — the gunshot (and hit/kill/reload/empty/spawn/pistol/
@@ -82,7 +92,7 @@ offline mode with bots so it is always immediately playable.
   raycasts against the map and player hitboxes (headshots ×2.2), owns
   health/kills/deaths/respawns and broadcasts tracers/damage/death events. Clients
   predict tracers/sound locally for responsiveness.
-- **Offline bots** — host players can add 0–5 simple bots (waypoint wandering,
+- **Offline bots** — host players can add 0–1024 simple bots (waypoint wandering,
   vision-cone combat) so matches are testable solo and against friends.
 - **LAN fallback** — same wire protocol over UDP with broadcast discovery
   (`255.255.255.255:7777`) and manual `IP:PORT` connect when Steam is unavailable.
@@ -180,7 +190,7 @@ fallback (and are covered by unit tests: peak/RMS/duration/WAV-header checks).
 src/main.cpp                  Game shell: loop, FPS controller, rendering, HUD, host logic
 src/ui/ui.cpp                 raygui screens (single RAYGUI_IMPLEMENTATION unit)
 src/core/math3d.h             Dependency-free vec3/AABB/ray math
-src/core/map.*                BLOCKYARD arena data + map raycast + spawn picking
+src/core/map.*                ERANGEL island data + spatial grid + raycast + spawn picking
 src/core/player_physics.*     AABB character controller (gravity/jump/crouch/step-up)
 src/core/protocol.*           Binary wire format shared by all transports
 src/core/audio_synth.*        Procedural SFX synthesis + WAV writer

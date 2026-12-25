@@ -6,11 +6,45 @@
 namespace rc {
 namespace {
 
-bool CollidesAny(const GameMap &map, const Aabb &a) {
-    for (const MapBox &box : map.boxes) {
-        if (Overlaps(a, box.bounds)) return true;
+// Visit collidable boxes whose grid cells overlap `area` (each box is indexed
+// in every cell its AABB covers, so any box overlapping `area` is guaranteed
+// to appear; duplicates across cells are harmless for these queries).
+// Falls back to a full scan when the map has no grid (or the area is huge),
+// keeping behaviour identical for hand-built maps.
+template <typename F>
+void ForEachBoxNear(const GameMap &map, const Aabb &area, F &&fn) {
+    if (map.boxGrid.empty()) {
+        for (size_t i = 0; i < map.boxes.size(); i++)
+            if (fn(static_cast<int>(i))) return;
+        return;
     }
-    return false;
+    int x0 = BoxGridCellOf(area.min.x), x1 = BoxGridCellOf(area.max.x);
+    int z0 = BoxGridCellOf(area.min.z), z1 = BoxGridCellOf(area.max.z);
+    if ((x1 - x0) + (z1 - z0) > 512) { // huge area: full scan is cheaper
+        for (size_t i = 0; i < map.boxes.size(); i++)
+            if (fn(static_cast<int>(i))) return;
+        return;
+    }
+    for (int cx = x0; cx <= x1; cx++) {
+        for (int cz = z0; cz <= z1; cz++) {
+            auto it = map.boxGrid.find(BoxGridKey(cx, cz));
+            if (it == map.boxGrid.end()) continue;
+            for (int idx : it->second)
+                if (fn(idx)) return;
+        }
+    }
+}
+
+bool CollidesAny(const GameMap &map, const Aabb &a) {
+    bool hit = false;
+    ForEachBoxNear(map, a, [&](int idx) {
+        if (Overlaps(a, map.boxes[static_cast<size_t>(idx)].bounds)) {
+            hit = true;
+            return true; // stop early
+        }
+        return false;
+    });
+    return hit;
 }
 
 // Try to step up onto a box whose top is at most kStepHeight above the feet.
@@ -19,19 +53,23 @@ bool CollidesAny(const GameMap &map, const Aabb &a) {
 // report success so the caller keeps the horizontal move.
 bool TryStepUp(const GameMap &map, PlayerBody &body, Vec3 &feet, float height) {
     Aabb moved = PlayerAabb(feet, height);
-    for (const MapBox &box : map.boxes) {
-        if (!Overlaps(moved, box.bounds)) continue;
+    bool stepped = false;
+    ForEachBoxNear(map, moved, [&](int idx) {
+        const MapBox &box = map.boxes[static_cast<size_t>(idx)];
+        if (!Overlaps(moved, box.bounds)) return false;
         float top = box.bounds.max.y;
         float rise = top - body.pos.y;
-        if (rise <= 0.01f || rise > kStepHeight) continue;
+        if (rise <= 0.01f || rise > kStepHeight) return false;
         Vec3 raised = feet;
         raised.y = top;
         if (!CollidesAny(map, PlayerAabb(raised, height))) {
             feet = raised;
-            return true;
+            stepped = true;
+            return true; // stop early
         }
-    }
-    return false;
+        return false;
+    });
+    return stepped;
 }
 
 } // namespace
@@ -133,12 +171,14 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
                 // Land on the highest box top we penetrated this step.
                 float landY = body.pos.y;
                 Aabb test = PlayerAabb(next, height);
-                for (const MapBox &box : map.boxes) {
+                ForEachBoxNear(map, test, [&](int idx) {
+                    const MapBox &box = map.boxes[static_cast<size_t>(idx)];
                     if (Overlaps(test, box.bounds) && box.bounds.max.y <= body.pos.y + kStepHeight + 0.4f &&
                         box.bounds.max.y > landY) {
                         landY = box.bounds.max.y;
                     }
-                }
+                    return false;
+                });
                 Vec3 landed = next;
                 landed.y = landY;
                 if (landY > body.pos.y && !CollidesAny(map, PlayerAabb(landed, height))) {
@@ -157,6 +197,29 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
             body.grounded = false;
         }
         body.pos.y = next.y;
+    }
+
+    // --- Snap-down -----------------------------------------------------------
+    // Walking down a step/ledge of <= kStepHeight should stay grounded. Without
+    // this, the first frame past the edge is airborne (ground friction off,
+    // air-accel on), the next frame lands again -- the grounded flag flickers
+    // every step and horizontal speed pulses: the "frictioning on ground" feel.
+    if (!body.grounded && wasGrounded && body.vel.y <= 0.0f) {
+        float bestTop = (body.pos.y <= kStepHeight) ? 0.0f : -1.0f; // ground plane
+        Aabb feetBox = PlayerAabb(body.pos, height);
+        ForEachBoxNear(map, feetBox, [&](int idx) {
+            const MapBox &box = map.boxes[static_cast<size_t>(idx)];
+            if (!Overlaps(feetBox, box.bounds)) return false;
+            float top = box.bounds.max.y;
+            if (top <= body.pos.y + 0.01f && top >= body.pos.y - kStepHeight && top > bestTop)
+                bestTop = top;
+            return false;
+        });
+        if (bestTop >= 0.0f && bestTop < body.pos.y) {
+            body.pos.y = bestTop;
+            body.vel.y = 0.0f;
+            body.grounded = true;
+        }
     }
 
     // --- X axis ------------------------------------------------------------
