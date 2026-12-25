@@ -29,6 +29,8 @@ BT="$(ls -d "$SDK"/build-tools/*/ | sort -V | tail -1)"
 ANDROID_JAR="$SDK/platforms/android-$JAR_API/android.jar"
 [ -f "$ANDROID_JAR" ] || ANDROID_JAR="$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)"
 echo "SDK=$SDK NDK=$NDK ABIS=$ABIS minApi=$MIN_API jar=$ANDROID_JAR build-tools=$BT"
+READ_ELF="$(find "$NDK/toolchains/llvm/prebuilt" -maxdepth 3 -name llvm-readelf -type f | head -1)"
+[ -n "$READ_ELF" ] && [ -x "$READ_ELF" ] || { echo "llvm-readelf not found in NDK" >&2; exit 1; }
 
 OUT="dist-android"
 rm -rf "$OUT"
@@ -46,15 +48,26 @@ for ABI in $ABIS; do
     cmake --build "$BUILD_DIR" -j
     SO="$(find "$BUILD_DIR" -name 'libblockyard3d.so' | head -1)"
     [ -n "$SO" ] || { echo "libblockyard3d.so not found for $ABI" >&2; exit 1; }
+    # Gate: every LOAD segment of the arm64 library must be 16 KB aligned,
+    # or Android 15+ (16 KB pages) rejects the APK at install time.
+    if [ "$ABI" = "arm64-v8a" ]; then
+        ALIGNMENTS="$("$READ_ELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}' | tr '\n' ' ')"
+        echo "$ABI LOAD segment alignments: $ALIGNMENTS"
+        for align in $ALIGNMENTS; do
+            [ "$((align))" -ge 16384 ] || { echo "LOAD alignment $align < 16KB in $SO - refusing to package" >&2; exit 1; }
+        done
+    fi
     mkdir -p "$OUT/lib/$ABI"
     cp "$SO" "$OUT/lib/$ABI/libblockyard3d.so"
     echo "staged $ABI: $SO"
 done
 
 # Base APK with manifest + game assets (sfx wavs), then STORE the native libs
-# uncompressed (zip -0) so they can be page-aligned and memory-mapped.
+# uncompressed (zip -0), aligned to 16 KB pages, and extracted at install
+# time (extractNativeLibs=true in the manifest) for maximum compatibility.
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
-    --manifest android/AndroidManifest.xml -A assets
+    --manifest android/AndroidManifest.xml --min-sdk-version "$MIN_API" \
+    --target-sdk-version 35 -A assets
 (cd "$OUT" && zip -0 -qr base.apk lib)
 
 # 16 KB page alignment for every .so (Android 15+ requirement), then verify.
