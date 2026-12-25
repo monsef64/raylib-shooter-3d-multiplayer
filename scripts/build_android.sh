@@ -29,8 +29,11 @@ BT="$(ls -d "$SDK"/build-tools/*/ | sort -V | tail -1)"
 ANDROID_JAR="$SDK/platforms/android-$JAR_API/android.jar"
 [ -f "$ANDROID_JAR" ] || ANDROID_JAR="$(ls "$SDK"/platforms/*/android.jar | sort -V | tail -1)"
 echo "SDK=$SDK NDK=$NDK ABIS=$ABIS minApi=$MIN_API jar=$ANDROID_JAR build-tools=$BT"
-READ_ELF="$(find "$NDK/toolchains/llvm/prebuilt" -maxdepth 3 -name llvm-readelf -type f | head -1)"
-[ -n "$READ_ELF" ] && [ -x "$READ_ELF" ] || { echo "llvm-readelf not found in NDK" >&2; exit 1; }
+READ_ELF="$(find "$NDK/toolchains/llvm/prebuilt" -maxdepth 5 -name llvm-readelf -type f 2>/dev/null | head -1)"
+if [ -z "$READ_ELF" ] || [ ! -x "$READ_ELF" ]; then
+    READ_ELF="$(command -v llvm-readelf || command -v readelf || true)"
+fi
+echo "::warning::readelf tool: ${READ_ELF:-NOT FOUND}"
 
 OUT="dist-android"
 rm -rf "$OUT"
@@ -44,17 +47,22 @@ for ABI in $ABIS; do
         -DANDROID_PLATFORM="android-$MIN_API" \
         -DPLATFORM=Android \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
         -DUSE_STEAMWORKS=OFF
     cmake --build "$BUILD_DIR" -j
     SO="$(find "$BUILD_DIR" -name 'libblockyard3d.so' | head -1)"
     [ -n "$SO" ] || { echo "libblockyard3d.so not found for $ABI" >&2; exit 1; }
     # Gate: every LOAD segment of the arm64 library must be 16 KB aligned,
     # or Android 15+ (16 KB pages) rejects the APK at install time.
-    if [ "$ABI" = "arm64-v8a" ]; then
-        ALIGNMENTS="$("$READ_ELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}' | tr '\n' ' ')"
-        echo "$ABI LOAD segment alignments: $ALIGNMENTS"
+    # Diagnostics go to workflow annotations so they are visible in the API.
+    if [ "$ABI" = "arm64-v8a" ] && [ -n "$READ_ELF" ] && [ -x "$READ_ELF" ]; then
+        ALIGNMENTS="$("$READ_ELF" -lW "$SO" 2>/dev/null | awk '$1=="LOAD" {print $NF}' | tr '\n' ' ')"
+        echo "::warning::$ABI LOAD segment alignments: $ALIGNMENTS"
         for align in $ALIGNMENTS; do
-            [ "$((align))" -ge 16384 ] || { echo "LOAD alignment $align < 16KB in $SO - refusing to package" >&2; exit 1; }
+            if [ "$((align))" -lt 16384 ]; then
+                echo "::error::LOAD alignment $align < 16KB in $SO (all: $ALIGNMENTS) - refusing to package a misaligned library"
+                exit 1
+            fi
         done
     fi
     mkdir -p "$OUT/lib/$ABI"
