@@ -28,10 +28,24 @@ void AddDecorAt(GameMap &m, float cx, float cz, float sx, float baseY, float sy,
 }
 
 
+void BuildBoxGrid(GameMap &m) {
+    m.boxGrid.clear();
+    for (int i = 0; i < static_cast<int>(m.boxes.size()); i++) {
+        const Aabb &b = m.boxes[static_cast<size_t>(i)].bounds;
+        int x0 = BoxGridCellOf(b.min.x), x1 = BoxGridCellOf(b.max.x);
+        int z0 = BoxGridCellOf(b.min.z), z1 = BoxGridCellOf(b.max.z);
+        for (int cx = x0; cx <= x1; cx++)
+            for (int cz = z0; cz <= z1; cz++)
+                m.boxGrid[BoxGridKey(cx, cz)].push_back(i);
+    }
+}
+
 } // namespace
 
-GameMap BuildBlockyardMap() {
+GameMap BuildErangelMap() {
     GameMap m;
+    m.name = MapNameOf(MapId::Erangel);
+    m.halfSize = 512.0f;
     const float H = m.halfSize; // 512 -> 1024 m island, Erangel-style
     std::mt19937 rng(20241224u);
     auto rr = [&](float lo, float hi) {
@@ -51,10 +65,13 @@ GameMap BuildBlockyardMap() {
     AddBox(m, 0, H, 2 * H + 2, 0, 3, 2, BoxKind::Wall, WR, WG, WB);
     AddBox(m, -H, 0, 2, 0, 3, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
     AddBox(m, H, 0, 2, 0, 3, 2 * H + 2, BoxKind::Wall, WR, WG, WB);
-    AddDecorAt(m, 0, -(H - 8), 2 * H - 4, 0.015f, 0.06f, 14, 192, 177, 132);
-    AddDecorAt(m, 0, H - 8, 2 * H - 4, 0.015f, 0.06f, 14, 192, 177, 132);
-    AddDecorAt(m, -(H - 8), 0, 14, 0.015f, 0.06f, 2 * H - 4, 192, 177, 132);
-    AddDecorAt(m, H - 8, 0, 14, 0.015f, 0.06f, 2 * H - 4, 192, 177, 132);
+    // Ground-decal heights are tiered (beach 0.26 > roadsH 0.20 > roadsV 0.15
+    // > fields 0.08 > island slab 0.01) with buried bottoms: near-coplanar
+    // tiers 1-2 cm apart z-fought and flashed at glancing angles.
+    AddDecorAt(m, 0, -(H - 8), 2 * H - 4, -0.02f, 0.28f, 14, 192, 177, 132);
+    AddDecorAt(m, 0, H - 8, 2 * H - 4, -0.02f, 0.28f, 14, 192, 177, 132);
+    AddDecorAt(m, -(H - 8), 0, 14, -0.02f, 0.28f, 2 * H - 4, 192, 177, 132);
+    AddDecorAt(m, H - 8, 0, 14, -0.02f, 0.28f, 2 * H - 4, 192, 177, 132);
 
     // ---- Central town-square platform (kept from the classic BLOCKYARD) ----
     AddBox(m, 0, 0, 10, 0, 1.5f, 10, BoxKind::Platform, 138, 142, 148);
@@ -273,10 +290,10 @@ GameMap BuildBlockyardMap() {
 
     // ---- Roads & fields (visual decor slabs) -------------------------------
     auto roadV = [&](float x, float z0, float z1) {
-        AddDecorAt(m, x, (z0 + z1) * 0.5f, 10, 0.02f, 0.05f, z1 - z0, 72, 74, 80);
+        AddDecorAt(m, x, (z0 + z1) * 0.5f, 10, -0.09f, 0.24f, z1 - z0, 72, 74, 80); // top 0.15
     };
     auto roadH = [&](float z, float x0, float x1) {
-        AddDecorAt(m, (x0 + x1) * 0.5f, z, x1 - x0, 0.028f, 0.05f, 10, 72, 74, 80);
+        AddDecorAt(m, (x0 + x1) * 0.5f, z, x1 - x0, -0.04f, 0.24f, 10, 72, 74, 80); // top 0.20
     };
     roadV(0, -H, H);
     roadH(0, -H, -6); roadH(0, 6, H); // abut the vertical road (no coplanar overlap)
@@ -286,7 +303,7 @@ GameMap BuildBlockyardMap() {
     roadH(90, 150, 500);                                // to Farm
     roadV(-300, 60, 282);                               // to Prison
     auto field = [&](float cx, float cz, float w, float d, uint8_t r, uint8_t g, uint8_t b) {
-        AddDecorAt(m, cx, cz, w, 0.02f, 0.04f, d, r, g, b);
+        AddDecorAt(m, cx, cz, w, -0.14f, 0.22f, d, r, g, b); // top 0.08, buried bottom
     };
     field(150, -140, 90, 50, 168, 158, 92);   // wheat
     field(-140, 120, 110, 60, 96, 134, 72);   // pasture
@@ -306,16 +323,88 @@ GameMap BuildBlockyardMap() {
     AddBox(m, -16, -18, 2, 0, 3, 2, BoxKind::Concrete, 150, 152, 156);
     AddBox(m, 18, 20, 2, 0, 3, 2, BoxKind::Concrete, 150, 152, 156);
 
-    // ---- Spatial grid over collidable boxes -------------------------------
-    for (int i = 0; i < static_cast<int>(m.boxes.size()); i++) {
-        const Aabb &b = m.boxes[static_cast<size_t>(i)].bounds;
-        int x0 = BoxGridCellOf(b.min.x), x1 = BoxGridCellOf(b.max.x);
-        int z0 = BoxGridCellOf(b.min.z), z1 = BoxGridCellOf(b.max.z);
-        for (int cx = x0; cx <= x1; cx++)
-            for (int cz = z0; cz <= z1; cz++)
-                m.boxGrid[BoxGridKey(cx, cz)].push_back(i);
-    }
+    BuildBoxGrid(m);
+    return m;
+}
 
+GameMap BuildArenaMap() {
+    GameMap m;
+    m.name = MapNameOf(MapId::Arena);
+    m.halfSize = 32.0f;
+    const float H = m.halfSize; // 32 -> classic 64x64 m arena
+
+    // ---- Perimeter walls (height 5) ---------------------------------------
+    const uint8_t WR = 105, WG = 112, WB = 120;
+    AddBox(m, 0, -H, 2 * H + 2, 0, 5, 1.5f, BoxKind::Wall, WR, WG, WB); // north
+    AddBox(m, 0, H, 2 * H + 2, 0, 5, 1.5f, BoxKind::Wall, WR, WG, WB);  // south
+    AddBox(m, -H, 0, 1.5f, 0, 5, 2 * H + 2, BoxKind::Wall, WR, WG, WB); // west
+    AddBox(m, H, 0, 1.5f, 0, 5, 2 * H + 2, BoxKind::Wall, WR, WG, WB);   // east
+
+    // ---- Central raised platform with 0.5 m stairs -------------------------
+    AddBox(m, 0, 0, 10, 0, 1.5f, 10, BoxKind::Platform, 138, 142, 148);
+    for (int s = -1; s <= 1; s += 2) {
+        AddBox(m, 0, s * 5.75f, 4, 0, 1.0f, 1.5f, BoxKind::Platform, 130, 134, 140);
+        AddBox(m, 0, s * 7.0f, 4, 0, 0.5f, 1.0f, BoxKind::Platform, 126, 130, 136);
+        AddBox(m, s * 5.75f, 0, 1.5f, 0, 1.0f, 4, BoxKind::Platform, 130, 134, 140);
+        AddBox(m, s * 7.0f, 0, 1.0f, 0, 0.5f, 4, BoxKind::Platform, 126, 130, 136);
+    }
+    AddBox(m, -2.5f, -2.5f, 2, 1.5f, 2, 2, BoxKind::Crate, 176, 138, 84);
+    AddBox(m, 3, 2.5f, 3, 1.5f, 1.15f, 0.8f, BoxKind::Barrier, 96, 120, 140);
+
+    // ---- Crate stacks -------------------------------------------------------
+    const uint8_t CR = 182, CG = 144, CB = 90;
+    auto crate = [&](float x, float z, float baseY) {
+        AddBox(m, x, z, 2, baseY, 2, 2, BoxKind::Crate, CR, CG, CB);
+    };
+    crate(-14, -12, 0); crate(-14, -12, 2);
+    crate(-11.8f, -12, 0);
+    crate(14, 12, 0); crate(14, 12, 2);
+    crate(11.8f, 12, 0);
+    crate(-16, 14, 0); crate(-16, 14, 2);
+    crate(16, -14, 0); crate(16, -14, 2);
+    crate(-6, -16, 0); crate(8, 18, 0);
+    crate(-20, -4, 0); crate(20, 5, 0);
+    crate(-9, 9, 0); crate(9, -9, 0);
+    crate(-4, -20, 0); crate(4, 20, 0);
+
+    // ---- Chest-high barriers ------------------------------------------------
+    const uint8_t BR = 100, BG = 122, BB = 142;
+    AddBox(m, -12, -22, 6, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, 12, 22, 6, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, -22, 10, 0.8f, 0, 1.15f, 6, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, 22, -10, 0.8f, 0, 1.15f, 6, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, 0, -13, 5, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, 0, 13, 5, 0, 1.15f, 0.8f, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, -13, 0, 0.8f, 0, 1.15f, 5, BoxKind::Barrier, BR, BG, BB);
+    AddBox(m, 13, 0, 0.8f, 0, 1.15f, 5, BoxKind::Barrier, BR, BG, BB);
+
+    // ---- Concrete pillars / blocks ------------------------------------------
+    const uint8_t PR = 150, PG = 152, PB = 156;
+    AddBox(m, -18, -18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
+    AddBox(m, 18, 18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
+    AddBox(m, 18, -18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
+    AddBox(m, -18, 18, 2, 0, 3, 2, BoxKind::Concrete, PR, PG, PB);
+    AddBox(m, -7, -7, 3, 0, 2.2f, 3, BoxKind::Concrete, 144, 146, 150);
+    AddBox(m, 7, 7, 3, 0, 2.2f, 3, BoxKind::Concrete, 144, 146, 150);
+    AddBox(m, 7, -18, 4, 0, 1.6f, 2, BoxKind::Concrete, PR, PG, PB);
+    AddBox(m, -7, 18, 4, 0, 1.6f, 2, BoxKind::Concrete, PR, PG, PB);
+
+    // ---- Spawn points (8, well inside the walls) ----------------------------
+    m.spawns = {{0, 0, -27}, {0, 0, 27}, {-27, 0, 0}, {27, 0, 0},
+                {-24, 0, -24}, {24, 0, -24}, {-24, 0, 24}, {24, 0, 24}};
+
+    // ---- Distant skyline decor (outside the walls, no collision) ------------
+    AddDecorAt(m, -70, -90, 26, 0, 34, 18, 84, 96, 110);
+    AddDecorAt(m, -20, -110, 34, 0, 48, 20, 76, 88, 102);
+    AddDecorAt(m, 45, -95, 22, 0, 28, 16, 90, 100, 114);
+    AddDecorAt(m, 95, -40, 20, 0, 40, 24, 80, 92, 106);
+    AddDecorAt(m, 110, 30, 28, 0, 30, 18, 86, 98, 110);
+    AddDecorAt(m, 60, 105, 36, 0, 44, 20, 78, 90, 104);
+    AddDecorAt(m, -15, 115, 24, 0, 26, 16, 88, 100, 114);
+    AddDecorAt(m, -85, 70, 22, 0, 38, 20, 82, 94, 108);
+    AddDecorAt(m, -105, -15, 18, 0, 24, 30, 90, 102, 112);
+
+    BuildBoxGrid(m);
     return m;
 }
 

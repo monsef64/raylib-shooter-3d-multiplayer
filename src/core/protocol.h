@@ -11,7 +11,7 @@
 
 namespace rc {
 
-inline constexpr uint32_t kProtocolVersion = 2;
+inline constexpr uint32_t kProtocolVersion = 3; // v3: Welcome carries host map id byte
 inline constexpr uint32_t kMaxPlayers = 12;  // simultaneous real players (host + clients)
 inline constexpr uint32_t kMaxBots = 1024;    // host-simulated bots (not counted above)
 inline constexpr uint32_t kBotIdBase = 1000000u; // bot ids are kBotIdBase + slot
@@ -74,7 +74,7 @@ struct Reader {
 
 // ---- Packet builders ---------------------------------------------------------
 std::vector<uint8_t> MakeHello(const std::string &playerName);
-std::vector<uint8_t> MakeWelcome(uint32_t yourId);
+std::vector<uint8_t> MakeWelcome(uint32_t yourId, uint8_t mapId = 0);
 std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc::Vec3 &vel,
                                      float yaw, float pitch, uint8_t flags);
 std::vector<uint8_t> MakeShot(uint32_t shooterId, uint32_t seq, const rc::Vec3 &origin,

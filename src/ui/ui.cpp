@@ -101,7 +101,13 @@ void UiInitStyles() {
 // Instead we track ONE focused field per screen and drive editMode from
 // mouse clicks ourselves: click a field to focus it, click elsewhere or
 // press Enter/Esc to unfocus. Typing then always goes to the focused box.
-enum TextFieldId { FIELD_NONE = 0, FIELD_SERVER_NAME = 1, FIELD_MANUAL_ADDR = 2, FIELD_PLAYER_NAME = 3 };
+enum TextFieldId {
+    FIELD_NONE = 0,
+    FIELD_SERVER_NAME = 1,
+    FIELD_MANUAL_ADDR = 2,
+    FIELD_PLAYER_NAME = 3,
+    FIELD_BOTS = 4
+};
 
 bool DrawTextField(MenuState &state, Rectangle bounds, char *text, int textSize, int fieldId) {
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -120,6 +126,18 @@ bool DrawTextField(MenuState &state, Rectangle bounds, char *text, int textSize,
 
 MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &settings) {
     MenuActions actions;
+    // Map select button: toggles BLOCKYARD arena <-> ERANGEL island. The host
+    // advertises the chosen map and clients load the same world (Welcome pkt).
+    auto drawMapToggle = [&](float bx, float by, float bw) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "Map: %s [%s]",
+                      settings.mapId == 1 ? "ERANGEL island (1024m)" : "BLOCKYARD arena (64m)",
+                      "click to switch");
+        if (GuiButton({bx, by, bw, 36}, buf)) {
+            settings.mapId = settings.mapId == 0 ? 1 : 0;
+            actions.settingsChanged = true;
+        }
+    };
     float sw = static_cast<float>(GetScreenWidth());
     float sh = static_cast<float>(GetScreenHeight());
     (void)sh;
@@ -159,7 +177,7 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
                       Color{150, 200, 150, 255});
         if (panel.x + panel.width + 330 < sw) DrawControlsHint(panel.x + panel.width + 16, panel.y + 60);
     } else if (state.screen == MenuScreen::Host) {
-        Rectangle panel = CenteredPanel(kPanelW, 380);
+        Rectangle panel = CenteredPanel(kPanelW, 452);
         GuiPanel(panel, "HOST A GAME");
         float x = panel.x + 28;
         float w = panel.width - 56;
@@ -168,15 +186,39 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
         GuiLabel({x, y, w, 24}, "Server name (click box, then type)");
         DrawTextField(state, {x, y + 26, w, 36}, state.serverName, sizeof(state.serverName),
                       FIELD_SERVER_NAME);
-        y += 84;
-        GuiLabel({x, y, w, 24}, "Bots (0-1024) - arrows, or console: addbot 1024");
-        int botsBefore = state.bots;
-        GuiSpinner({x, y + 26, w, 36}, "", &state.bots, 0, 1024, false);
-        if (state.bots != botsBefore) settings.bots = state.bots;
+        y += 70;
+        GuiLabel({x, y, w, 24}, "Map for this game (advertised to joiners)");
+        drawMapToggle(x, y + 24, w);
+        y += 76;
+        GuiLabel({x, y, w, 24}, "Bots (click box, type 0-1024, or console: addbot 1024)");
+        // Numeric textbox (replaces the old spinner): digits-only, parsed live
+        // while editing and clamped to 0..1024; normalised when focus leaves.
+        bool botsEditing = DrawTextField(state, {x, y + 26, w, 36}, state.botsText,
+                                         sizeof(state.botsText), FIELD_BOTS);
+        if (botsEditing) {
+            char digits[16];
+            int di = 0;
+            for (const char *c = state.botsText; *c && di < 15; c++)
+                if (*c >= '0' && *c <= '9') digits[di++] = *c;
+            digits[di] = '\0';
+            if (std::strcmp(digits, state.botsText) != 0) {
+                std::strncpy(state.botsText, digits, sizeof(state.botsText) - 1);
+                state.botsText[sizeof(state.botsText) - 1] = '\0';
+            }
+            if (di > 0) {
+                int v = std::max(0, std::min(1024, std::atoi(digits)));
+                if (v != state.bots) {
+                    state.bots = v;
+                    settings.bots = v;
+                }
+            }
+        } else {
+            std::snprintf(state.botsText, sizeof(state.botsText), "%d", state.bots);
+        }
         y += 84;
         char info[128];
-        std::snprintf(info, sizeof(info), "Map: %s   Max players: %u   Backend: %s",
-                      GameMap::kName, static_cast<unsigned>(kMaxPlayers), ctx.backendName.c_str());
+        std::snprintf(info, sizeof(info), "Max players: %u   Backend: %s",
+                      static_cast<unsigned>(kMaxPlayers), ctx.backendName.c_str());
         GuiLabel({x, y, w, 24}, info);
         y += 30;
         const char *note = ctx.steamActive
@@ -253,7 +295,7 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
             if (GuiButton({x + w - 130, y + 26, 130, 36}, "CONNECT")) {
                 actions.kind = MenuActions::Kind::JoinServer;
                 actions.joinServer.name = "Manual server";
-                actions.joinServer.mapName = GameMap::kName;
+                actions.joinServer.mapName = MapNameOf(static_cast<MapId>(settings.mapId));
                 actions.joinServer.address = state.manualAddress;
                 actions.joinServer.viaSteam = false;
             }
@@ -261,21 +303,23 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
             GuiLabel({x, y, w, 24}, "Servers are discovered through Steam lobbies (AppID 480).");
         }
     } else if (state.screen == MenuScreen::Settings) {
-        Rectangle panel = CenteredPanel(kPanelW, 440);
+        Rectangle panel = CenteredPanel(kPanelW, 504);
         GuiPanel(panel, "SETTINGS");
         float x = panel.x + 28;
         float w = panel.width - 56;
         float y = panel.y + 52;
         if (DrawCommonSettings(x, y, w, settings)) actions.settingsChanged = true;
+        GuiLabel({x, y + 222, w, 24}, "Map for games you host / play offline");
+        drawMapToggle(x, y + 246, w);
         // Player name override (used instead of Steam persona when set).
-        GuiLabel({x, y + 226, w, 24}, "Player name (blank = Steam persona)");
+        GuiLabel({x, y + 292, w, 24}, "Player name (blank = Steam persona)");
         static char nameBuf[48] = {};
         static bool nameInit = false;
         if (!nameInit) {
             std::strncpy(nameBuf, settings.playerName.c_str(), sizeof(nameBuf) - 1);
             nameInit = true;
         }
-        DrawTextField(state, {x, y + 252, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
+        DrawTextField(state, {x, y + 318, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
         if (std::strcmp(nameBuf, settings.playerName.c_str()) != 0) {
             settings.playerName = nameBuf;
             actions.settingsChanged = true;

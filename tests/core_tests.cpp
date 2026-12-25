@@ -64,8 +64,31 @@ static void TestMath() {
     CHECK(fUp.y > 0.8f);
 }
 
+static void TestArenaMap() {
+    GameMap arena = BuildArenaMap();
+    CHECK(arena.name == "BLOCKYARD");
+    CHECK_NEAR(arena.halfSize, 32.0f, 0.001f);
+    CHECK(arena.spawns.size() == 8);
+    CHECK(arena.boxes.size() >= 35);
+    CHECK(!arena.boxGrid.empty());
+    // Northward ray from the centre hits the perimeter wall (inner z=-31.25).
+    RayHit wall = RaycastMap(arena, {0, 2, 0}, {0, 0, -1}, 100.0f);
+    CHECK(wall.hit);
+    CHECK(wall.boxIndex >= 0);
+    CHECK_NEAR(wall.point.z, -31.25f, 0.05f);
+    for (const Vec3 &sp : arena.spawns)
+        CHECK(!BodyCollides(arena, sp, kPlayerHeight));
+    // MapId helpers + BuildMap dispatch.
+    CHECK(MapNameOf(MapId::Arena) == std::string("BLOCKYARD"));
+    CHECK(MapNameOf(MapId::Erangel) == std::string("ERANGEL"));
+    CHECK(MapIdFromName("ERANGEL") == MapId::Erangel);
+    CHECK(MapIdFromName("whatever") == MapId::Arena);
+    CHECK_NEAR(BuildMap(MapId::Arena).halfSize, 32.0f, 0.001f);
+    CHECK_NEAR(BuildMap(MapId::Erangel).halfSize, 512.0f, 0.001f);
+}
+
 static void TestMap() {
-    GameMap map = BuildBlockyardMap();
+    GameMap map = BuildErangelMap();
     CHECK(map.boxes.size() >= 400);
     CHECK(map.spawns.size() == 16);
     CHECK(map.halfSize >= 256.0f);          // large island map
@@ -98,7 +121,7 @@ static void TestMap() {
 }
 
 static void TestPhysics() {
-    GameMap map = BuildBlockyardMap();
+    GameMap map = BuildErangelMap();
 
     // Gravity: dropped player lands and grounds.
     {
@@ -259,8 +282,21 @@ static void TestProtocol() {
         CHECK(ParseWeaponSync(MakeWeaponSync(8, 3, 2), ws));
         CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.rockets == 2);
         CHECK(!ParseRocketState(MakeExplosion({0, 0, 0}), rs));
-        CHECK(kProtocolVersion == 2);
+        CHECK(kProtocolVersion == 3);
         CHECK(kMaxBots == 1024);
+        {   // Welcome carries id + map byte; older (short) packets still parse.
+            auto w = MakeWelcome(42, 1);
+            Reader r(w.data(), w.size());
+            CHECK(r.U8() == static_cast<uint8_t>(Pkt::Welcome));
+            CHECK(r.U32() == 42);
+            CHECK(!r.AtEnd());
+            CHECK(r.U8() == 1);
+            auto w0 = MakeWelcome(7);
+            Reader r0(w0.data(), w0.size());
+            r0.U8();
+            CHECK(r0.U32() == 7);
+            CHECK(r0.U8() == 0); // default map = arena
+        }
         CHECK(kBotIdBase > 900u && kBotIdBase > kMaxPlayers);
     }
 }
@@ -348,6 +384,7 @@ static void TestSettings() {
     s.volume = 0.42f;
     s.playerName = "tester";
     s.bots = 4;
+    s.mapId = 1;
     s.showMinimap = false;
     s.realisticGraphics = true;
     CHECK(s.Save(path));
@@ -357,6 +394,8 @@ static void TestSettings() {
     CHECK_NEAR(loaded.volume, 0.42f, 0.01f);
     CHECK(loaded.playerName == "tester");
     CHECK(loaded.bots == 4);
+    CHECK(loaded.mapId == 1);
+    CHECK(Settings().mapId == 0); // arena is the default map
     CHECK(!loaded.showMinimap);
     CHECK(loaded.realisticGraphics);
     CHECK(!Settings().realisticGraphics); // off by default
@@ -365,16 +404,17 @@ static void TestSettings() {
     // Out-of-range values are clamped on load.
     {
         std::ofstream out("core_test_bad.cfg");
-        out << "volume=9\nbots=99999\nmouse_sens=-5\n";
+        out << "volume=9\nbots=99999\nmouse_sens=-5\nmap=99\n";
     }
     Settings clamped;
     CHECK(clamped.Load("core_test_bad.cfg"));
     CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots == 1024);
+    CHECK(clamped.mapId == 1); // out-of-range map clamped to Erangel
     std::remove("core_test_bad.cfg");
 }
 
 static void TestBhop() {
-    GameMap map = BuildBlockyardMap();
+    GameMap map = BuildErangelMap();
     const float dt = 1.0f / 60.0f;
 
     // Plain run (no jump) tops out at walk speed.
@@ -495,7 +535,7 @@ static void TestSnapDown() {
 }
 
 static void TestNoclip() {
-    GameMap map = BuildBlockyardMap();
+    GameMap map = BuildErangelMap();
     // Noclip flies through the perimeter wall and vertically.
     {
         PlayerBody b;
@@ -528,6 +568,7 @@ static void TestNoclip() {
 
 int main() {
     TestMath();
+    TestArenaMap();
     TestMap();
     TestPhysics();
     TestSnapDown();

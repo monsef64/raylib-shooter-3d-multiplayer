@@ -214,6 +214,11 @@ void SteamTransport::RefreshDiscovery() {
 
 std::vector<DiscoveredServer> SteamTransport::Discovery() { return lobbies_; }
 
+void SteamTransport::SetAdvertisedMap(const std::string &mapName) {
+    advertisedMap_ = mapName;
+    if (lobbyId_.IsValid()) ApplyLobbyData();
+}
+
 void SteamTransport::SetAdvertisedPlayers(uint32_t players, uint32_t maxPlayers) {
     advertisedPlayers_ = players;
     advertisedMax_ = maxPlayers;
@@ -230,7 +235,7 @@ void SteamTransport::ApplyLobbyData() {
     if (!lobbyId_.IsValid()) return;
     char buf[16];
     SteamMatchmaking()->SetLobbyData(lobbyId_, "name", pendingServerName_.c_str());
-    SteamMatchmaking()->SetLobbyData(lobbyId_, "map", GameMap::kName);
+    SteamMatchmaking()->SetLobbyData(lobbyId_, "map", advertisedMap_.c_str());
     SteamMatchmaking()->SetLobbyData(lobbyId_, "ver", "1");
     std::snprintf(buf, sizeof(buf), "%u", advertisedPlayers_);
     SteamMatchmaking()->SetLobbyData(lobbyId_, "players", buf);
@@ -320,7 +325,7 @@ void SteamTransport::OnLobbyMatchList(LobbyMatchList_t *pInfo, bool bIOFailure) 
         s.name = SteamMatchmaking()->GetLobbyData(lobby, "name");
         if (s.name.empty()) s.name = "Unnamed server";
         s.mapName = SteamMatchmaking()->GetLobbyData(lobby, "map");
-        if (s.mapName.empty()) s.mapName = GameMap::kName;
+        if (s.mapName.empty()) s.mapName = advertisedMap_;
         s.lobbyId = lobby.ConvertToUint64();
         s.address = std::to_string(s.lobbyId);
         const char *players = SteamMatchmaking()->GetLobbyData(lobby, "players");

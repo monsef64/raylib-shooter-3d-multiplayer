@@ -60,6 +60,7 @@ public:
     void RefreshDiscovery() override {}
     std::vector<DiscoveredServer> Discovery() override;
 
+    void SetAdvertisedMap(const std::string &mapName) override { advertisedMap_ = mapName; }
     void SetAdvertisedPlayers(uint32_t players, uint32_t maxPlayers) override {
         advertisedPlayers_ = players;
         advertisedMax_ = maxPlayers;
@@ -81,6 +82,7 @@ private:
     sockaddr_in hostAddr_{};
     uint16_t port_ = 7777;
     std::string serverName_;
+    std::string advertisedMap_ = "BLOCKYARD";
     uint32_t advertisedPlayers_ = 1;
     uint32_t advertisedMax_ = 12;
     double lastAnnounce_ = 0.0;

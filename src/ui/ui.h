@@ -19,6 +19,7 @@ struct MenuState {
     char manualAddress[64] = "127.0.0.1:7777";
     int activeField = 0; // focused text field id (0 = none); see ui.cpp
     int bots = 3;
+    char botsText[16] = "3"; // editable mirror of `bots` (bots textbox in Host panel)
     float browserScroll = 0.0f; // rows scrolled
 };
 

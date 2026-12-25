@@ -67,6 +67,8 @@ public:
 
     // Steam extras (no-ops for LAN). Lobby player count shown in browser.
     virtual void SetAdvertisedPlayers(uint32_t, uint32_t) {}
+    // Map name advertised in discovery (browser column + client map select).
+    virtual void SetAdvertisedMap(const std::string &) {}
     virtual uint64_t CurrentLobbyId() const { return 0; }
     // Set when a friend invites / rich-presence joins while in the menu.
     virtual uint64_t TakePendingJoinLobby() { return 0; }
