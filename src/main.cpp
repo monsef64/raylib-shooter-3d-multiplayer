@@ -828,6 +828,7 @@ void main()
     int burstShotIdx = 0;
     double lastShotAtTime = -10.0;
     float landDip = 0.0f;      // camera landing dip (m)
+    float hintTimer = 14.0f;   // seconds to show the controls hint at match start
     float muzzleTimer = 0.0f;
     // Own-footstep stride state (remote ents carry theirs in PlayerEnt).
     Vec3 localStepAnchor{};
@@ -949,6 +950,7 @@ void main()
         burstShotIdx = 0;
         lastShotAtTime = -10.0;
         landDip = 0.0f;
+        hintTimer = 14.0f;
         muzzleTimer = 0.0f;
         hitmarkTimer = 0.0f;
         killmarkTimer = 0.0f;
@@ -1636,7 +1638,7 @@ void main()
             if (ft - lastShotAtTime > 0.35) burstShotIdx = 0;
             std::uniform_real_distribution<float> rd(-1.0f, 1.0f);
             RecoilImpulse ri = RecoilForShot(def, burstShotIdx++, rd(rng));
-            const float retain = 0.25f;
+            const float retain = 0.35f;
             localBody.pitch = ClampF(localBody.pitch + ri.pitch * retain, -1.45f, 1.45f);
             localBody.yaw = WrapAngle(localBody.yaw + ri.yaw * retain);
             recoilPitchOff += ri.pitch * (1.0f - retain);
@@ -3191,7 +3193,7 @@ void main()
                     while (inputHistory.size() > 512) inputHistory.pop_front();
                 }
                 if (!preStepGrounded && localBody.grounded && !localBody.swimming)
-                    landDip = std::min(0.30f, std::max(0.0f, -preStepVelY) * 0.012f);
+                    landDip = std::min(0.34f, std::max(0.0f, -preStepVelY) * 0.016f);
                 landDip *= std::exp(-7.0f * dt);
                 // Own footsteps: full volume for walking/sprinting, hushed when crouched.
                 float lhSpeed = std::sqrt(localBody.vel.x * localBody.vel.x +
@@ -3212,6 +3214,7 @@ void main()
 
             // Weapon timers + switching + firing.
             fireCooldown -= dt;
+            hintTimer = std::max(0.0f, hintTimer - dt);
             swingTimer = std::max(0.0f, swingTimer - dt);
             if (reloadTimer > 0.0f) {
                 reloadTimer -= dt;
@@ -3427,14 +3430,14 @@ void main()
             float bobF = (localBody.grounded && !localBody.swimming)
                              ? std::min(1.0f, hSpeedC / 5.0f)
                              : 0.0f;
-            camPos.y += std::sin(localBody.walkPhase * 2.0f) * 0.028f * bobF - landDip;
+            camPos.y += std::sin(localBody.walkPhase * 2.0f) * 0.042f * bobF - landDip;
             if (hSpeedC < 0.4f && localBody.grounded && !localBody.swimming)
                 camPos.y += std::sin(static_cast<float>(GetTime()) * 1.3f) * 0.0035f;
             Vec3 rightNow = RightFromYaw(localBody.yaw);
             camPos += rightNow * (leanVal * 0.42f);
             camFwd = ForwardFromYawPitch(localBody.yaw + recoilYawOff,
                                          localBody.pitch + recoilPitchOff);
-            camRoll = leanVal * 0.15f + std::sin(localBody.walkPhase) * 0.007f * bobF;
+            camRoll = leanVal * 0.15f + std::sin(localBody.walkPhase) * 0.011f * bobF;
             cam.position = ToRay(camPos);
             cam.target = ToRay(camPos + camFwd);
             cam.up = ToRay(Normalize(Vec3{0, 1, 0} * std::cos(camRoll) -
@@ -4034,6 +4037,14 @@ void main()
                 if (state == AppState::InGame && camPos.y < kWaterLevel) {
                     DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(sh),
                                   Color{14, 64, 104, 105});
+                }
+
+                // Controls hint (fades after the first seconds of a match).
+                if (hintTimer > 0.0f && localAlive) {
+                    const char *hint = touchMode
+                        ? "Left stick move \xC2\xB7 right-drag look \xC2\xB7 DRIVE button enters a car"
+                        : "WASD move \xC2\xB7 F drive a car \xC2\xB7 Q/E peek \xC2\xB7 Shift sprint \xC2\xB7 R reload";
+                    DrawText(hint, 16, static_cast<int>(sh - 30.0f), 17, Color{235, 242, 252, 210});
                 }
 
                 // Vehicle prompt / speedometer.

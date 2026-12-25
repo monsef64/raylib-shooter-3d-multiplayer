@@ -113,6 +113,13 @@ target_include_directories(blockyard3d PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/raygui
 )
 target_link_libraries(blockyard3d PRIVATE raylib)
+if(ANDROID AND ANDROID_ABI MATCHES "64")
+    # Android 15+ devices with 16 KB pages refuse to load (or even install)
+    # libraries whose ELF LOAD segments are not 16 KB aligned. Aligning the
+    # ZIP entries (zipalign -P 16) is not enough on its own: the linker must
+    # emit 16 KB-aligned segments too.
+    target_link_options(blockyard3d PRIVATE -Wl,-z,max-page-size=16384)
+endif()
 if(WIN32)
     target_link_libraries(blockyard3d PRIVATE ws2_32)
 endif()
