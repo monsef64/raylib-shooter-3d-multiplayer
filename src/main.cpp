@@ -321,8 +321,9 @@ struct SfxBank {
     Sound empty{};
     Sound spawn{};
     Sound pistol{};
-    Sound katana{};
-    Sound rocket{};
+    Sound knife{};
+    Sound sniper{};
+    Sound grenadeThrow{};
     Sound explosion{};
     Sound pickup{};
     bool ready = false;
@@ -342,7 +343,8 @@ struct SfxBank {
         float vol = distance <= 0.01f ? 1.0f : ClampF(9.0f / (9.0f + distance), 0.06f, 1.0f);
         float pitch = 0.95f + static_cast<float>(rand()) / RAND_MAX * 0.1f;
         if (weapon == WeaponId::Pistol) Play(pistol, vol, pitch);
-        else if (weapon == WeaponId::Katana) Play(katana, vol * 0.7f, pitch);
+        else if (weapon == WeaponId::Knife) Play(knife, vol * 0.7f, pitch);
+        else if (weapon == WeaponId::Sniper) Play(sniper, vol, pitch);
         else if (weapon == WeaponId::M4) PlayM4(vol, seed);
         else Play(shoot, vol, pitch);
     }
@@ -405,8 +407,9 @@ SfxBank LoadSfxBank(Settings &settings) {
     bank.empty = loadOrSynth("assets/sfx/empty.wav", GenerateEmptyClick());
     bank.spawn = loadOrSynth("assets/sfx/spawn.wav", GenerateSpawnBlip());
     bank.pistol = loadOrSynth("assets/sfx/pistol.wav", GeneratePistolShot());
-    bank.katana = loadOrSynth("assets/sfx/katana.wav", GenerateKatanaSwing());
-    bank.rocket = loadOrSynth("assets/sfx/rocket.wav", GenerateRocketLaunch());
+    bank.knife = loadOrSynth("assets/sfx/knife.wav", GenerateKatanaSwing());
+    bank.sniper = loadOrSynth("assets/sfx/sniper.wav", GenerateSniperShot());
+    bank.grenadeThrow = loadOrSynth("assets/sfx/throw.wav", GenerateGrenadeThrow());
     bank.explosion = loadOrSynth("assets/sfx/explosion.wav", GenerateExplosionBoom());
     bank.pickup = loadOrSynth("assets/sfx/pickup.wav", GeneratePickupChime());
     bank.ready = IsAudioDeviceReady();
@@ -435,8 +438,13 @@ struct PlayerEnt {
     float muzzle = 0.0f;
     bool posKnown = false; // true after first PlayerState (snap, don't glide)
     WeaponId weapon = WeaponId::M4;
-    int rockets = 0;               // authoritative rocket count (host)
-    double rocketGateUntil = 0.0;  // host rate-limit for RPG fire
+    int grenades = kGrenadesOnSpawn; // authoritative grenade count (host)
+    double grenadeGateUntil = 0.0; // host rate-limit for grenade throws
+    // Third-person FBX weapon clone (shares the loaded viewmodel model,
+    // owns its own GPU meshes; built lazily when the ent is near).
+    FbxClone weaponClone;
+    bool cloneReady = false;
+    WeaponId cloneWeapon = WeaponId::Count;
     bool god = false;              // console cheat: host ignores damage to this ent
     float leanVal = 0.0f;          // rendered lean (-1..1), smoothed (remote players)
     int8_t netLean = 0;            // last lean received from network/host sim
@@ -687,24 +695,27 @@ void main()
     // Optional per-weapon models replacing the box viewmodels. Loaded from
     // the save.cfg paths when set, otherwise auto-discovered in
     // assets/models/viewmodels/<weapon>.fbx. Index order matches WeaponId.
-    const char *vmWeaponNames[4] = {"m4", "pistol", "katana", "rpg"};
-    const char *vmWeaponLabels[4] = {"M4", "Pistol", "Katana", "RPG"};
-    FbxViewmodel viewmodels[4];
+    const char *vmWeaponNames[5] = {"m4", "pistol", "knife", "sniper", "grenade"};
+    const char *vmWeaponLabels[5] = {"M4", "Pistol", "Knife", "Sniper", "Grenade"};
+    FbxViewmodel viewmodels[5];
+    bool vmClonesDirty = false; // set on (un)load; clones rebuild next frame
     std::vector<std::pair<std::string, int>> vmStartupLog;
     auto VmSettingsPath = [&](int i) -> std::string {
         switch (i) {
         case 0: return settings.viewmodelM4;
         case 1: return settings.viewmodelPistol;
-        case 2: return settings.viewmodelKatana;
-        default: return settings.viewmodelRpg;
+        case 2: return settings.viewmodelKnife;
+        case 3: return settings.viewmodelSniper;
+        default: return settings.viewmodelGrenade;
         }
     };
     auto VmSetSettingsPath = [&](int i, const std::string &p) {
         switch (i) {
         case 0: settings.viewmodelM4 = p; break;
         case 1: settings.viewmodelPistol = p; break;
-        case 2: settings.viewmodelKatana = p; break;
-        default: settings.viewmodelRpg = p; break;
+        case 2: settings.viewmodelKnife = p; break;
+        case 3: settings.viewmodelSniper = p; break;
+        default: settings.viewmodelGrenade = p; break;
         }
     };
     auto VmInfoString = [](const FbxViewmodel &vm) -> std::string {
@@ -717,17 +728,29 @@ void main()
             std::ifstream in(p, std::ios::binary);
             return in.good();
         };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < static_cast<int>(WeaponId::Count); i++) {
             std::string cfg = VmSettingsPath(i);
             std::string chosen;
             bool explicitCfg = !cfg.empty();
             if (explicitCfg) {
                 chosen = cfg;
             } else {
-                const std::string base = std::string("assets/models/viewmodels/") + vmWeaponNames[i];
-                const std::string candidates[3] = {base + ".fbx", base + ".FBX",
-                                                   std::string("models/viewmodels/") +
-                                                       vmWeaponNames[i] + ".fbx"};
+                const std::string nm = vmWeaponNames[i];
+                std::vector<std::string> candidates = {
+                    "assets/models/" + nm + ".fbx", "assets/models/" + nm + ".FBX",
+                    "assets/models/viewmodels/" + nm + ".fbx",
+                    "assets/models/viewmodels/" + nm + ".FBX",
+                    "models/" + nm + ".fbx", "models/viewmodels/" + nm + ".fbx",
+                    nm + ".fbx"};
+                if (i == static_cast<int>(WeaponId::Knife))
+                    candidates.insert(candidates.begin() + 2,
+                                      "assets/models/viewmodels/katana.fbx"); // legacy name
+                if (i == static_cast<int>(WeaponId::Sniper))
+                    candidates.insert(candidates.begin() + 2,
+                                      "assets/models/viewmodels/rpg.fbx"); // legacy name
+                if (i == static_cast<int>(WeaponId::Grenade))
+                    candidates.insert(candidates.begin(),
+                                      "assets/models/throwable_grenade.fbx"); // pack name
                 for (const std::string &cand : candidates)
                     if (fileExists(cand)) { chosen = cand; break; }
             }
@@ -816,6 +839,7 @@ void main()
     std::deque<InputRec> inputHistory;
     uint32_t inputSeq = 0;
     uint32_t lastAckProcessed = 0;
+    double reconcileSnapUntil = -100.0; // suppress big-snap right after (re)spawn
     float predAccum = 0.0f;
     float predHostAccum = 0.0f;
     float leanVal = 0.0f; // local player lean (-1..1), drives peek camera
@@ -826,6 +850,7 @@ void main()
         bool hasLast = false;
         int8_t vehThr = 0, vehSteer = 0;
         bool vehBrake = false;
+        bool acceptNextSeq = false; // after respawn: adopt the next input's seq as base
     };
     std::unordered_map<uint32_t, RemoteInputState> remoteInputs;
 
@@ -875,9 +900,10 @@ void main()
 
     // ---- Weapon inventory (local player) -----------------------------------
     WeaponId localWeapon = WeaponId::M4;
-    int weaponAmmo[static_cast<size_t>(WeaponId::Count)] = {30, 12, 0, 0};
-    int localRockets = 0; // total rockets owned (loaded one included)
-    bool hasRpg = false;  // picked up the RPG since last death
+    int weaponAmmo[static_cast<size_t>(WeaponId::Count)] = {30, 12, 0, 5, 0};
+    int localGrenades = kGrenadesOnSpawn; // grenades carried (host-authoritative)
+    bool hasSniper = false;               // picked up the sniper since last death
+    float adsAmount = 0.0f;               // 0 hip .. 1 aiming down sights
     float swingTimer = 0.0f;
     double dryToastAt = -100.0;
     float fireCooldown = 0.0f;
@@ -888,10 +914,12 @@ void main()
         localWeapon = WeaponId::M4;
         weaponAmmo[static_cast<size_t>(WeaponId::M4)] = WeaponDefOf(WeaponId::M4).magSize;
         weaponAmmo[static_cast<size_t>(WeaponId::Pistol)] = WeaponDefOf(WeaponId::Pistol).magSize;
-        weaponAmmo[static_cast<size_t>(WeaponId::Katana)] = 0;
-        weaponAmmo[static_cast<size_t>(WeaponId::Rpg)] = 0;
-        localRockets = 0;
-        hasRpg = false;
+        weaponAmmo[static_cast<size_t>(WeaponId::Knife)] = 0;
+        weaponAmmo[static_cast<size_t>(WeaponId::Sniper)] = WeaponDefOf(WeaponId::Sniper).magSize;
+        weaponAmmo[static_cast<size_t>(WeaponId::Grenade)] = 0;
+        localGrenades = kGrenadesOnSpawn;
+        hasSniper = false;
+        adsAmount = 0.0f;
         reloadTimer = 0.0f;
         swingTimer = 0.0f;
     };
@@ -921,13 +949,13 @@ void main()
     double deathAt = -100.0;
     uint32_t killerOfLocal = 0;
 
-    // ---- Rockets / RPG pickup / toasts ---------------------------------------
-    struct RocketFx { Vec3 pos, vel; float age = 0.0f; };
-    std::map<uint64_t, RocketFx> rocketsFx; // visuals (key: ownerId<<32 | seq)
-    struct HostRocket { uint32_t ownerId = 0, seq = 0; Vec3 pos, vel; float age = 0.0f; bool alive = true; };
-    std::vector<HostRocket> hostRockets; // host-authoritative rockets
-    bool rpgAvailable = true;
-    double rpgRespawnAt = -1.0;
+    // ---- Grenade visuals / sniper pickup / toasts ---------------------------------------
+    struct GrenadeFx { Vec3 pos, vel; float age = 0.0f; };
+    std::map<uint64_t, GrenadeFx> grenadesFx; // visuals (key: ownerId<<32 | seq)
+    struct HostGrenade { uint32_t ownerId = 0, seq = 0; Vec3 pos, vel; float age = 0.0f; bool alive = true; };
+    std::vector<HostGrenade> hostGrenades; // host-authoritative thrown grenades
+    bool sniperAvailable = true;
+    double sniperRespawnAt = -1.0;
     float shakeAmp = 0.0f;
     std::vector<Toast> toasts;
 
@@ -1004,10 +1032,10 @@ void main()
         nextId = 2;
         ResetLocalWeapons();
         fireCooldown = 0.0f;
-        rocketsFx.clear();
-        hostRockets.clear();
-        rpgAvailable = true;
-        rpgRespawnAt = -1.0;
+        grenadesFx.clear();
+        hostGrenades.clear();
+        sniperAvailable = true;
+        sniperRespawnAt = -1.0;
         toasts.clear();
         consoleOpen = false;
         consoleLog.clear();
@@ -1151,6 +1179,7 @@ void main()
             VmSetSettingsPath(idx, path);
             settings.Save();
         }
+        vmClonesDirty = true;
         AddConsoleLine("FBX viewmodel " + std::string(vmWeaponLabels[idx]) + " loaded: " + path +
                            " (" + VmInfoString(viewmodels[idx]) + ").",
                        1);
@@ -1158,7 +1187,7 @@ void main()
     };
     auto VmOnShoot = [&](WeaponId w) {
         FbxViewmodel &vm = viewmodels[static_cast<size_t>(w)];
-        if (vm.ready) vm.player.TriggerShoot(vm.model, w == WeaponId::Katana);
+        if (vm.ready) vm.player.TriggerShoot(vm.model, w == WeaponId::Knife, adsAmount > 0.5f);
     };
     auto VmOnReload = [&]() {
         FbxViewmodel &vm = viewmodels[static_cast<size_t>(localWeapon)];
@@ -1251,8 +1280,9 @@ void main()
 
     auto SwitchWeapon = [&](WeaponId w) {
         if (w == localWeapon) return;
-        if (w == WeaponId::Rpg && !hasRpg) return;
+        if (w == WeaponId::Sniper && !hasSniper) return;
         localWeapon = w;
+        adsAmount = 0.0f;
         VmOnEquip(w);
         reloadTimer = 0.0f;
         swingTimer = 0.0f;
@@ -1262,12 +1292,12 @@ void main()
                 if (!offline)
                     transport->Broadcast(MakeWeaponSync(
                         localId, static_cast<uint8_t>(w),
-                        static_cast<uint8_t>(std::min(me->rockets, 255))));
+                        static_cast<uint8_t>(std::min(me->grenades, 255))));
             }
         } else if (!offline) {
             transport->SendToHost(MakeWeaponSync(
                 localId, static_cast<uint8_t>(w),
-                static_cast<uint8_t>(std::min(localRockets, 255))));
+                static_cast<uint8_t>(std::min(localGrenades, 255))));
         }
     };
 
@@ -1314,9 +1344,9 @@ void main()
         e->health = 100;
         e->alive = true;
         e->respawnAt = -1.0;
-        // Death costs you the RPG (it goes back to the centre pickup cycle).
-        e->rockets = 0;
-        if (e->weapon == WeaponId::Rpg) e->weapon = WeaponId::M4;
+        // Death costs you the sniper (it goes back to the centre pickup cycle).
+        e->grenades = kGrenadesOnSpawn;
+        if (e->weapon == WeaponId::Sniper) e->weapon = WeaponId::M4;
         if (id == localId) {
             localBody.pos = pos;
             localBody.vel = {0, 0, 0};
@@ -1326,8 +1356,17 @@ void main()
         }
         if (!offline) {
             transport->Broadcast(MakeRespawn(id, pos, 100, AckSeqFor(id)));
-            if (auto itr = remoteInputs.find(id); itr != remoteInputs.end())
+            if (auto itr = remoteInputs.find(id); itr != remoteInputs.end()) {
                 itr->second.pending.clear();
+                // Respawn snap-back fix: the client sent no inputs while dead,
+                // so the host's expected seq (lastApplied+1) may never arrive
+                // (pre-death packets were cleared above). Without this the
+                // host would repeat the stale pre-death input forever and
+                // drag the respawned player back to the spawn point. Adopt
+                // the next arriving input's seq as the new base instead.
+                itr->second.hasLast = false;
+                itr->second.acceptNextSeq = true;
+            }
             BroadcastHealthSync(*e);
             transport->Broadcast(MakeWeaponSync(id, static_cast<uint8_t>(e->weapon), 0));
         }
@@ -1358,7 +1397,7 @@ void main()
             AddFeed(kName + "  >  " + victim->name, Color{255, 190, 120, 255});
             if (victim->id == localId) {
                 deathAt = now;
-                if (hasRpg) AddToast("You dropped the RPG - grab it again at the centre.", 2);
+                if (hasSniper) AddToast("You dropped the sniper - grab it again at the centre.", 2);
             }
         } else if (!offline) {
             BroadcastHealthSync(*victim);
@@ -1431,7 +1470,7 @@ void main()
         // The host hears other players'/bots' shots positionally (its own shot
         // already sounded locally in FireShot; clients hear tracers).
         if (shooterId != localId && IsAudioDeviceReady() &&
-            (def.hitscan || weaponIn == WeaponId::Katana)) {
+            (def.hitscan || weaponIn == WeaponId::Knife)) {
             Vec3 sp = shooter ? shooter->body.pos : origin;
             sfx.PlayShoot(Length(sp - localBody.pos), weaponIn, seq + shooterId);
         }
@@ -1442,16 +1481,16 @@ void main()
         return result;
     };
 
-    // ---- Rockets (host-authoritative) ------------------------------------------
-    auto EraseNearestRocketVisual = [&](const Vec3 &at, float maxDist) {
+    // ---- Grenades (host-authoritative) ------------------------------------
+    auto EraseNearestGrenadeVisual = [&](const Vec3 &at, float maxDist) {
         uint64_t bestKey = 0;
         float bestD = maxDist;
         bool found = false;
-        for (auto &kv : rocketsFx) {
+        for (auto &kv : grenadesFx) {
             float d = Length(kv.second.pos - at);
             if (d < bestD) { bestD = d; bestKey = kv.first; found = true; }
         }
-        if (found) rocketsFx.erase(bestKey);
+        if (found) grenadesFx.erase(bestKey);
         return found;
     };
 
@@ -1461,11 +1500,12 @@ void main()
         SpawnParticles(at, Color{90, 88, 84, 255}, 12, 2.5f, 0.2f);
     };
 
-    // Host-authoritative explosion: splash damage (+self-damage and knockback
-    // for rocket jumps), then broadcast so remote clients play FX/sound.
-    auto ExplodeRocketAt = [&](const Vec3 &at, uint32_t ownerId) {
+    // Host-authoritative explosion: splash damage (+self-damage and
+    // knockback, so grenade jumps work), then broadcast so remote clients
+    // play FX/sound.
+    auto ExplodeGrenadeAt = [&](const Vec3 &at, uint32_t ownerId) {
         ClientExplodeFx(at);
-        EraseNearestRocketVisual(at, 3.0f);
+        EraseNearestGrenadeVisual(at, 3.0f);
         float localD = Length((localBody.pos + Vec3{0, 1.1f, 0}) - at);
         if (IsAudioDeviceReady()) {
             float vol = ClampF(16.0f / (16.0f + localD), 0.04f, 1.0f);
@@ -1478,9 +1518,9 @@ void main()
             Vec3 feet = victim.id == localId ? localBody.pos : victim.body.pos;
             Vec3 chest = feet + Vec3{0, 1.1f, 0};
             float d = Length(chest - at);
-            if (d >= kRocketSplashRadius) return true;
-            float fall = 1.0f - d / kRocketSplashRadius;
-            float dmgF = kRocketMaxDamage * fall;
+            if (d >= kGrenadeSplashRadius) return true;
+            float fall = 1.0f - d / kGrenadeSplashRadius;
+            float dmgF = kGrenadeMaxDamage * fall;
             Vec3 toV = chest - at;
             if (d > 0.01f) {
                 RayHit wall = RaycastMap(map, at, toV / d, d);
@@ -1496,105 +1536,101 @@ void main()
         });
     };
 
-    auto StepHostRockets = [&](float dt) {
-        for (HostRocket &r : hostRockets) {
-            if (!r.alive) continue;
-            r.age += dt;
-            Vec3 prev = r.pos;
-            r.pos += r.vel * dt;
-            bool boom = false;
-            Vec3 boomAt = r.pos;
-            Vec3 step = r.pos - prev;
+    // Thrown grenades: gravity, bounce off floors/walls, timed fuse.
+    auto StepHostGrenades = [&](float dt) {
+        for (HostGrenade &g : hostGrenades) {
+            if (!g.alive) continue;
+            g.age += dt;
+            g.vel.y -= kGrenadeGravity * dt;
+            Vec3 prev = g.pos;
+            g.pos += g.vel * dt;
+            Vec3 step = g.pos - prev;
             float stepLen = Length(step);
             if (stepLen > 0.001f) {
-                RayHit wh = RaycastMap(map, prev, step / stepLen, stepLen + 0.05f);
-                if (wh.hit) { boom = true; boomAt = wh.point; }
+                RayHit wh = RaycastMap(map, prev, step / stepLen, stepLen + 0.02f);
+                if (wh.hit) {
+                    g.pos = wh.point;
+                    if (g.vel.y < 0.0f && wh.point.y <= prev.y + 0.02f) {
+                        // floor: bounce and scrub horizontal speed
+                        g.vel.y = -g.vel.y * kGrenadeBounce;
+                        g.vel.x *= 0.72f;
+                        g.vel.z *= 0.72f;
+                        if (std::abs(g.vel.y) < 1.2f) g.vel.y = 0.0f;
+                        g.pos = wh.point + Vec3{0, 0.03f, 0};
+                    } else {
+                        g.vel = g.vel * -0.35f; // wall: bounce back, damped
+                        g.pos = prev + step * 0.25f;
+                    }
+                }
             }
-            if (!boom) {
-                ForEachActiveEnt([&](PlayerEnt &e) {
-                    if (!e.alive) return true;
-                    if (e.id == r.ownerId && r.age < 0.25f) return true; // launch grace
-                    Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
-                    Vec3 chest = feet + Vec3{0, 1.05f, 0};
-                    float len2 = LengthSq(step);
-                    float tt = len2 > 1e-8f ? ClampF(Dot(chest - prev, step) / len2, 0.0f, 1.0f) : 0.0f;
-                    Vec3 closest = prev + step * tt;
-                    if (Length(chest - closest) < 0.95f) { boom = true; boomAt = closest; return false; }
-                    return true;
-                });
-            }
-            if (r.age > 4.0f) { boom = true; boomAt = r.pos; }
-            r.pos = boomAt;
-            if (boom) {
-                r.alive = false;
-                ExplodeRocketAt(boomAt, r.ownerId);
+            if (g.age >= kGrenadeFuseSeconds) {
+                g.alive = false;
+                ExplodeGrenadeAt(g.pos, g.ownerId);
             }
         }
     };
 
-    auto SpawnHostRocket = [&](uint32_t ownerId, uint32_t seq) {
+    auto SpawnHostGrenade = [&](uint32_t ownerId, uint32_t seq) {
         PlayerEnt *owner = EntOf(ownerId);
         if (!owner || !owner->alive) return;
-        if (owner->rockets <= 0) return;
-        if (now < owner->rocketGateUntil) return;
-        owner->rocketGateUntil = now + 0.5;
-        owner->rockets--;
+        if (owner->grenades <= 0) return;
+        if (now < owner->grenadeGateUntil) return;
+        owner->grenadeGateUntil = now + kGrenadeFireGateSeconds;
+        owner->grenades--;
         Vec3 dir = ForwardFromYawPitch(owner->body.yaw, owner->body.pitch);
         Vec3 right = RightFromYaw(owner->body.yaw);
-        HostRocket r;
-        r.ownerId = ownerId;
-        r.seq = seq;
-        r.pos = owner->body.Eye() + dir * 0.9f + right * 0.22f;
-        r.vel = dir * kRocketSpeed;
-        r.age = 0.0f;
-        r.alive = true;
-        hostRockets.push_back(r);
+        HostGrenade g;
+        g.ownerId = ownerId;
+        g.seq = seq;
+        g.pos = owner->body.Eye() + dir * 0.7f + right * 0.2f;
+        g.vel = dir * kGrenadeThrowSpeed + Vec3{0, kGrenadeUpBias, 0};
+        g.age = 0.0f;
+        g.alive = true;
+        hostGrenades.push_back(g);
         if (!offline) {
-            transport->Broadcast(MakeRocketState(ownerId, seq, r.pos, r.vel, true));
+            transport->Broadcast(MakeGrenadeState(ownerId, seq, g.pos, g.vel, true));
             transport->Broadcast(MakeWeaponSync(
-                ownerId, static_cast<uint8_t>(WeaponId::Rpg),
-                static_cast<uint8_t>(std::min(owner->rockets, 255))));
+                ownerId, static_cast<uint8_t>(owner->weapon),
+                static_cast<uint8_t>(std::min(owner->grenades, 255))));
         }
-        if (ownerId == localId) localRockets = owner->rockets;
+        if (ownerId == localId) localGrenades = owner->grenades;
     };
 
-    // RPG pickup at the centre platform: first living player to touch it
-    // gets 3 rockets; it respawns 20 s later.
-    auto HostPickupCheck = [&]() {
-        if (rpgAvailable) {
+    // Sniper pickup at the centre platform: first living player to touch it
+    // gets the sniper; it respawns 20 s later.
+    auto HostSniperPickupCheck = [&]() {
+        if (sniperAvailable) {
             ForEachActiveEnt([&](PlayerEnt &e) {
                 if (!e.alive) return true;
                 Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
-                float dx = feet.x - kRpgPickupPos.x;
-                float dz = feet.z - kRpgPickupPos.z;
-                float dy = std::abs(feet.y - kRpgPickupPos.y);
+                float dx = feet.x - kSniperPickupPos.x;
+                float dz = feet.z - kSniperPickupPos.z;
+                float dy = std::abs(feet.y - kSniperPickupPos.y);
                 if (dx * dx + dz * dz < 1.7f * 1.7f && dy < 2.2f) {
-                    e.rockets = kRpgRocketsOnPickup;
-                    e.weapon = WeaponId::Rpg;
-                    rpgAvailable = false;
-                    rpgRespawnAt = now + kRpgPickupRespawnSeconds;
+                    e.weapon = WeaponId::Sniper;
+                    sniperAvailable = false;
+                    sniperRespawnAt = now + kSniperPickupRespawnSeconds;
                     if (!offline) {
                         transport->Broadcast(MakePickupSync(false));
                         transport->Broadcast(MakeWeaponSync(
-                            e.id, static_cast<uint8_t>(WeaponId::Rpg),
-                            static_cast<uint8_t>(kRpgRocketsOnPickup)));
+                            e.id, static_cast<uint8_t>(WeaponId::Sniper),
+                            static_cast<uint8_t>(std::min(e.grenades, 255))));
                     }
                     if (e.id == localId) {
-                        hasRpg = true;
-                        localRockets = e.rockets;
-                        SwitchWeapon(WeaponId::Rpg);
-                        AddToast("RPG acquired! Point and click.", 1);
+                        hasSniper = true;
+                        SwitchWeapon(WeaponId::Sniper);
+                        AddToast("Sniper acquired! Right-click to scope.", 1);
                         if (IsAudioDeviceReady()) sfx.Play(sfx.pickup, settings.volume, 1.0f);
                     }
                     return false; // picked up: stop scanning
                 }
                 return true;
             });
-        } else if (rpgRespawnAt > 0.0 && now >= rpgRespawnAt) {
-            rpgAvailable = true;
-            rpgRespawnAt = -1.0;
+        } else if (sniperRespawnAt > 0.0 && now >= sniperRespawnAt) {
+            sniperAvailable = true;
+            sniperRespawnAt = -1.0;
             if (!offline) transport->Broadcast(MakePickupSync(true));
-            if (!hasRpg) AddToast("The RPG is back at the centre!", 0);
+            if (!hasSniper) AddToast("The sniper is back at the centre!", 0);
         }
     };
 
@@ -1755,10 +1791,11 @@ void main()
         recoil = std::min(1.0f, recoil + (localWeapon == WeaponId::Pistol ? 0.75f : 1.0f));
         muzzleTimer = def.hitscan ? 0.055f : 0.0f;
         VmOnShoot(localWeapon);
-        if (localWeapon == WeaponId::Katana) swingTimer = def.fireInterval;
+        if (localWeapon == WeaponId::Knife) swingTimer = def.fireInterval;
         if (IsAudioDeviceReady()) {
             if (localWeapon == WeaponId::Pistol) sfx.Play(sfx.pistol, settings.volume, 1.0f);
-            else if (localWeapon == WeaponId::Katana) sfx.Play(sfx.katana, settings.volume, 1.0f);
+            else if (localWeapon == WeaponId::Knife) sfx.Play(sfx.knife, settings.volume, 1.0f);
+            else if (localWeapon == WeaponId::Sniper) sfx.Play(sfx.sniper, settings.volume, 1.0f);
             else if (localWeapon == WeaponId::M4) sfx.PlayM4(settings.volume, shotSeq);
             else sfx.Play(sfx.shoot, settings.volume, 1.0f);
         }
@@ -1786,6 +1823,8 @@ void main()
         float hSpeed = std::sqrt(localBody.vel.x * localBody.vel.x + localBody.vel.z * localBody.vel.z);
         float spread = def.baseSpread + bloom + hSpeed * 0.0012f + (!localBody.grounded ? 0.012f : 0.0f) -
                        (localBody.crouch ? 0.002f : 0.0f);
+        if (localWeapon == WeaponId::Sniper && adsAmount < 0.45f) spread *= 14.0f; // hip-fire wild
+        spread *= 1.0f - 0.85f * adsAmount; // aiming down sights tightens the cone
         if (spread < 0.0f) spread = 0.0f;
         std::uniform_real_distribution<float> sd(-1.0f, 1.0f);
         Vec3 right = RightFromYaw(localBody.yaw);
@@ -1817,28 +1856,28 @@ void main()
         }
     };
 
-    // RPG: predicted visual locally, authoritative rocket on the host.
-    auto FireRocket = [&]() {
+    // Grenade: predicted visual locally, authoritative throw on the host.
+    auto ThrowGrenade = [&]() {
         shotSeq++;
-        fireCooldown = WeaponDefOf(WeaponId::Rpg).fireInterval;
-        recoil = 1.3f;
-        muzzleTimer = 0.09f;
-        VmOnShoot(localWeapon);
-        if (IsAudioDeviceReady()) sfx.Play(sfx.rocket, settings.volume, 1.0f);
+        fireCooldown = WeaponDefOf(WeaponId::Grenade).fireInterval;
+        swingTimer = WeaponDefOf(WeaponId::Grenade).fireInterval;
+        if (FbxViewmodel &vm = viewmodels[static_cast<size_t>(WeaponId::Grenade)]; vm.ready)
+            vm.player.TriggerThrow(vm.model);
+        if (IsAudioDeviceReady()) sfx.Play(sfx.grenadeThrow, settings.volume, 1.0f);
         recentOwnShots[shotSeq] = now;
         Vec3 eye = localBody.Eye();
         Vec3 dir = ForwardFromYawPitch(localBody.yaw, localBody.pitch);
         Vec3 right = RightFromYaw(localBody.yaw);
-        RocketFx fx;
-        fx.pos = eye + dir * 0.9f + right * 0.22f;
-        fx.vel = dir * kRocketSpeed;
+        GrenadeFx fx;
+        fx.pos = eye + dir * 0.7f + right * 0.2f;
+        fx.vel = dir * kGrenadeThrowSpeed + Vec3{0, kGrenadeUpBias, 0};
         fx.age = 0.0f;
-        rocketsFx[((static_cast<uint64_t>(localId) << 32) | shotSeq)] = fx;
+        grenadesFx[((static_cast<uint64_t>(localId) << 32) | shotSeq)] = fx;
         if (isHost) {
-            SpawnHostRocket(localId, shotSeq); // decrements + mirrors localRockets
+            SpawnHostGrenade(localId, shotSeq); // decrements + mirrors localGrenades
         } else if (!offline) {
-            localRockets = std::max(0, localRockets - 1); // prediction; host syncs back
-            transport->SendToHost(MakeRocketFire(localId, shotSeq));
+            localGrenades = std::max(0, localGrenades - 1); // prediction; host syncs back
+            transport->SendToHost(MakeGrenadeFire(localId, shotSeq));
         }
     };
 
@@ -1885,13 +1924,13 @@ void main()
                     transport->SendToPeer(msg.peer, MakeHealthSync(o.id, o.name, o.health, o.kills,
                                                                    o.deaths, o.alive));
                 }
-                transport->SendToPeer(msg.peer, MakePickupSync(rpgAvailable));
+                transport->SendToPeer(msg.peer, MakePickupSync(sniperAvailable));
                 for (auto &kv2 : ents) {
                     const PlayerEnt &o = kv2.second;
-                    if (o.weapon != WeaponId::M4 || o.rockets > 0)
+                    if (o.weapon != WeaponId::M4 || o.grenades > 0)
                         transport->SendToPeer(msg.peer, MakeWeaponSync(
                             o.id, static_cast<uint8_t>(o.weapon),
-                            static_cast<uint8_t>(std::min(o.rockets, 255))));
+                            static_cast<uint8_t>(std::min(o.grenades, 255))));
                 }
                 BroadcastHealthSync(e);
                 transport->SetAdvertisedPlayers(RealPlayerCount(), kMaxPlayers);
@@ -1980,12 +2019,12 @@ void main()
                 hostValidateShot(it->second, shot.origin, shot.dir, shot.seq, w);
                 break;
             }
-            case Pkt::RocketFire: {
+            case Pkt::GrenadeFire: {
                 auto it = peerToId.find(msg.peer);
                 if (it == peerToId.end()) break;
-                RocketFireMsg rf;
-                if (!ParseRocketFire(msg.data, rf)) break;
-                SpawnHostRocket(it->second, rf.seq);
+                GrenadeFireMsg gf;
+                if (!ParseGrenadeFire(msg.data, gf)) break;
+                SpawnHostGrenade(it->second, gf.seq);
                 break;
             }
             case Pkt::WeaponSync: {
@@ -1997,8 +2036,9 @@ void main()
                 PlayerEnt *e = EntOf(it->second);
                 if (e && ws.weapon < static_cast<uint8_t>(WeaponId::Count)) {
                     e->weapon = static_cast<WeaponId>(ws.weapon);
+                    e->grenades = ws.specialAmmo;
                     if (!offline)
-                        transport->Broadcast(MakeWeaponSync(e->id, ws.weapon, ws.rockets), msg.peer);
+                        transport->Broadcast(MakeWeaponSync(e->id, ws.weapon, ws.specialAmmo), msg.peer);
                 }
                 break;
             }
@@ -2064,7 +2104,7 @@ void main()
                 // Prediction reconciliation: roll back to the authoritative
                 // state the host acked, replay newer inputs (identical
                 // fixed-step sim), then blend any residual error.
-                if (welcomeReceived && st.ackSeq != 0 && st.ackSeq >= lastAckProcessed) {
+                if (welcomeReceived && st.ackSeq != 0 && st.ackSeq > lastAckProcessed) {
                     int foundAt = -1;
                     for (int i = 0; i < static_cast<int>(inputHistory.size()); i++)
                         if (inputHistory[static_cast<size_t>(i)].seq == st.ackSeq) { foundAt = i; break; }
@@ -2092,7 +2132,7 @@ void main()
                         while (!inputHistory.empty() && inputHistory.front().seq <= st.ackSeq)
                             inputHistory.pop_front();
                         lastAckProcessed = st.ackSeq;
-                    } else if (Length(st.pos - localBody.pos) > 4.0f) {
+                    } else if (now > reconcileSnapUntil && Length(st.pos - localBody.pos) > 4.0f) {
                         localBody.pos = st.pos;
                         localBody.vel = st.vel;
                         lastAckProcessed = st.ackSeq;
@@ -2144,6 +2184,12 @@ void main()
             PlayerEnt *shooter = EntOf(tr.shooterId);
             if (shooter) {
                 shooter->muzzle = 0.06f;
+                if (shooter->cloneReady && shooter->cloneWeapon == shooter->weapon) {
+                    const FbxViewmodel &svm = viewmodels[static_cast<size_t>(shooter->weapon)];
+                    if (svm.ready)
+                        shooter->weaponClone.player.TriggerShoot(
+                            svm.model, shooter->weapon == WeaponId::Knife);
+                }
                 float dist = Length(shooter->body.pos - localBody.pos);
                 if (IsAudioDeviceReady()) sfx.PlayShoot(dist, shooter->weapon, tr.seq + tr.shooterId);
             }
@@ -2186,7 +2232,7 @@ void main()
                     Color{255, 190, 120, 255});
             if (d.victimId == localId) {
                 deathAt = now;
-                if (hasRpg) AddToast("You dropped the RPG - grab it again at the centre.", 2);
+                if (hasSniper) AddToast("You dropped the sniper - grab it again at the centre.", 2);
             }
             if (d.killerId == localId && d.victimId != localId) {
                 killmarkTimer = 0.6f;
@@ -2207,6 +2253,7 @@ void main()
                 localBody.vel = {0, 0, 0};
                 inputHistory.clear();
                 lastAckProcessed = rs.ackSeq;
+                reconcileSnapUntil = now + 0.75; // ignore stale pre-respawn states briefly
                 predAccum = 0.0f;
                 drivingVehicle = -1;
                 chaseInit = false;
@@ -2271,17 +2318,29 @@ void main()
                 me->pingMs = static_cast<int>((now - pingSentAt) * 1000.0);
             break;
         }
-        case Pkt::RocketState: {
-            RocketStateMsg rs;
-            if (!ParseRocketState(msg.data, rs)) break;
-            uint64_t key = (static_cast<uint64_t>(rs.ownerId) << 32) | rs.seq;
-            if (rs.alive) {
-                RocketFx &fx = rocketsFx[key];
-                fx.pos = rs.pos;
-                fx.vel = rs.vel;
-                fx.age = 0.0f;
+        case Pkt::GrenadeState: {
+            GrenadeStateMsg gs;
+            if (!ParseGrenadeState(msg.data, gs)) break;
+            uint64_t key = (static_cast<uint64_t>(gs.ownerId) << 32) | gs.seq;
+            if (gs.alive) {
+                auto git = grenadesFx.find(key);
+                if (git == grenadesFx.end()) {
+                    GrenadeFx &fx = grenadesFx[key];
+                    fx.pos = gs.pos;
+                    fx.vel = gs.vel;
+                    fx.age = 0.0f;
+                    if (gs.ownerId != localId && IsAudioDeviceReady()) {
+                        float d = Length(gs.pos - localBody.pos);
+                        if (d < 45.0f)
+                            sfx.Play(sfx.grenadeThrow,
+                                     settings.volume * ClampF(10.0f / (10.0f + d), 0.1f, 1.0f), 1.0f);
+                    }
+                } else {
+                    git->second.pos = gs.pos;
+                    git->second.vel = gs.vel;
+                }
             } else {
-                rocketsFx.erase(key); // Explosion packet plays the FX
+                grenadesFx.erase(key); // Explosion packet plays the FX
             }
             break;
         }
@@ -2289,7 +2348,7 @@ void main()
             ExplosionMsg ex;
             if (!ParseExplosion(msg.data, ex)) break;
             ClientExplodeFx(ex.pos);
-            EraseNearestRocketVisual(ex.pos, 3.0f);
+            EraseNearestGrenadeVisual(ex.pos, 3.0f);
             Vec3 chest = localBody.pos + Vec3{0, 1.1f, 0};
             float d = Length(chest - ex.pos);
             if (IsAudioDeviceReady()) {
@@ -2298,8 +2357,8 @@ void main()
             }
             if (d < 13.0f) shakeAmp = std::max(shakeAmp, (1.0f - d / 13.0f) * 0.5f);
             PlayerEnt *me = LocalEnt();
-            if (me && me->alive && d < kRocketSplashRadius && d > 0.01f) {
-                float fall = 1.0f - d / kRocketSplashRadius;
+            if (me && me->alive && d < kGrenadeSplashRadius && d > 0.01f) {
+                float fall = 1.0f - d / kGrenadeSplashRadius;
                 Vec3 push = (chest - ex.pos) / d;
                 localBody.vel += push * (16.0f * fall) + Vec3{0, 9.0f * fall, 0};
             }
@@ -2308,9 +2367,9 @@ void main()
         case Pkt::PickupSync: {
             PickupSyncMsg ps;
             if (!ParsePickupSync(msg.data, ps)) break;
-            if (ps.available && !rpgAvailable && !hasRpg)
-                AddToast("The RPG is back at the centre!", 0);
-            rpgAvailable = ps.available;
+            if (ps.available && !sniperAvailable && !hasSniper)
+                AddToast("The sniper is back at the centre!", 0);
+            sniperAvailable = ps.available;
             break;
         }
         case Pkt::WeaponSync: {
@@ -2320,14 +2379,14 @@ void main()
             PlayerEnt *e = EntOf(ws.playerId);
             if (e) {
                 e->weapon = static_cast<WeaponId>(ws.weapon);
-                e->rockets = ws.rockets;
+                e->grenades = ws.specialAmmo;
             }
             if (ws.playerId == localId) {
-                localRockets = ws.rockets;
-                if (ws.weapon == static_cast<uint8_t>(WeaponId::Rpg) && !hasRpg) {
-                    hasRpg = true;
-                    SwitchWeapon(WeaponId::Rpg);
-                    AddToast("RPG acquired! Point and click.", 1);
+                localGrenades = ws.specialAmmo;
+                if (ws.weapon == static_cast<uint8_t>(WeaponId::Sniper) && !hasSniper) {
+                    hasSniper = true;
+                    SwitchWeapon(WeaponId::Sniper);
+                    AddToast("Sniper acquired! Right-click to scope.", 1);
                     if (IsAudioDeviceReady()) sfx.Play(sfx.pickup, settings.volume, 1.0f);
                 }
             }
@@ -2355,8 +2414,18 @@ void main()
                 while (!rst.pending.empty() && rst.pending.begin()->first <= rst.lastApplied)
                     rst.pending.erase(rst.pending.begin());
                 NetInputMsg cur;
+                auto it0 = rst.acceptNextSeq ? rst.pending.begin() : rst.pending.end();
                 auto it = rst.pending.find(rst.lastApplied + 1);
-                if (it != rst.pending.end()) {
+                if (rst.acceptNextSeq && it0 != rst.pending.end()) {
+                    // First input after a respawn: adopt its seq as the base
+                    // (the in-between seqs were never sent while dead).
+                    cur = it0->second;
+                    rst.pending.erase(it0);
+                    rst.lastApplied = cur.seq;
+                    rst.lastInput = cur;
+                    rst.hasLast = true;
+                    rst.acceptNextSeq = false;
+                } else if (it != rst.pending.end()) {
                     cur = it->second;
                     rst.pending.erase(it);
                     rst.lastApplied = cur.seq;
@@ -2646,7 +2715,7 @@ void main()
         auto parseVmWeapon = [&](const std::string &tok) -> int {
             std::string t = tok;
             for (char &ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < static_cast<int>(WeaponId::Count); i++)
                 if (t == vmWeaponNames[i]) return i;
             return -1;
         };
@@ -2680,8 +2749,8 @@ void main()
             AddConsoleLine("  noclip [on|off]   fly through walls (Space up, Ctrl down)");
             AddConsoleLine("  god [on|off]      invulnerable (host/offline)");
             AddConsoleLine("  notarget [on|off] bots ignore you (host/offline)");
-            AddConsoleLine("  give rpg          RPG + 3 rockets, auto-equipped (host/offline)");
-            AddConsoleLine("  give ammo         refill all weapons + 3 rockets (host/offline)");
+            AddConsoleLine("  give sniper       sniper (auto-equipped, host/offline)");
+            AddConsoleLine("  give ammo         refill all weapons + 3 grenades (host/offline)");
             AddConsoleLine("  heal              full health / respawn if dead (host/offline)");
             AddConsoleLine("  kill              suicide (host/offline)");
             AddConsoleLine("  addbot [n]        add n bots (host/offline)");
@@ -2689,7 +2758,7 @@ void main()
             AddConsoleLine("  showfps [on|off]  toggle the FPS overlay");
             AddConsoleLine("  vsync [on|off]    vertical sync (restart to apply)");
             AddConsoleLine("  viewmodel         FBX viewmodel status (ufbx)");
-            AddConsoleLine("  loadviewmodel <m4|pistol|katana|rpg> <path.fbx>");
+            AddConsoleLine("  loadviewmodel <m4|pistol|knife|sniper|grenade> <path.fbx>");
             AddConsoleLine("  unloadviewmodel <weapon|all>  back to box viewmodel");
             AddConsoleLine("  vm_anim / vm_play <name>      list / play FBX animations");
             AddConsoleLine("  vm_offset/vm_rotate/vm_scale/vm_reset  tune FBX placement");
@@ -2721,28 +2790,26 @@ void main()
         } else if (cmd == "give") {
             if (!isHost) { hostOnly(); }
             else if (PlayerEnt *me = LocalEnt()) {
-                if (arg == "rpg") {
-                    me->rockets = std::min(99, me->rockets + kRpgRocketsOnPickup);
-                    hasRpg = true;
-                    localRockets = me->rockets;
-                    SwitchWeapon(WeaponId::Rpg);
-                    AddConsoleLine("RPG + " + std::to_string(kRpgRocketsOnPickup) +
-                                       " rockets (total " + std::to_string(me->rockets) + ").", 1);
+                if (arg == "sniper") {
+                    hasSniper = true;
+                    SwitchWeapon(WeaponId::Sniper);
+                    AddConsoleLine("Sniper acquired (right-click to scope).", 1);
                 } else if (arg == "ammo") {
                     weaponAmmo[static_cast<size_t>(WeaponId::M4)] = WeaponDefOf(WeaponId::M4).magSize;
                     weaponAmmo[static_cast<size_t>(WeaponId::Pistol)] =
                         WeaponDefOf(WeaponId::Pistol).magSize;
-                    me->rockets = std::min(99, me->rockets + 3);
-                    localRockets = me->rockets;
-                    if (me->rockets > 0) hasRpg = true;
+                    weaponAmmo[static_cast<size_t>(WeaponId::Sniper)] =
+                        WeaponDefOf(WeaponId::Sniper).magSize;
+                    me->grenades = std::min(99, me->grenades + 3);
+                    localGrenades = me->grenades;
                     reloadTimer = 0.0f;
                     if (!offline)
                         transport->Broadcast(MakeWeaponSync(
                             localId, static_cast<uint8_t>(me->weapon),
-                            static_cast<uint8_t>(std::min(me->rockets, 255))));
+                            static_cast<uint8_t>(std::min(me->grenades, 255))));
                     AddConsoleLine("Ammo refilled.", 1);
                 } else {
-                    AddConsoleLine("Usage: give rpg | give ammo", 2);
+                    AddConsoleLine("Usage: give sniper | give ammo", 2);
                 }
             } else AddConsoleLine("No local player yet.", 3);
         } else if (cmd == "heal") {
@@ -2861,7 +2928,7 @@ void main()
                                " saved - restart the game to apply.", 1);
         } else if (cmd == "viewmodel" || cmd == "viewmodels") {
             bool any = false;
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < static_cast<int>(WeaponId::Count); i++) {
                 FbxViewmodel &vm = viewmodels[i];
                 if (vm.ready) {
                     any = true;
@@ -2892,8 +2959,9 @@ void main()
             }
         } else if (cmd == "unloadviewmodel") {
             if (arg == "all") {
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < static_cast<int>(WeaponId::Count); i++) {
                     UnloadFbxViewmodel(viewmodels[i]);
+                    vmClonesDirty = true;
                     VmSetSettingsPath(i, "");
                 }
                 settings.Save();
@@ -3241,8 +3309,8 @@ void main()
                     for (const Vehicle &v : vehicles)
                         if (v.driverId != 0 || v.speed != 0.0f) BroadcastVehicle(v);
                 }
-                StepHostRockets(dt);
-                HostPickupCheck();
+                StepHostGrenades(dt);
+                HostSniperPickupCheck();
             }
 
             // Respawn timers.
@@ -3283,12 +3351,12 @@ void main()
                         return true;
                     });
                 }
-                for (auto &r : hostRockets) {
-                    transport->Broadcast(MakeRocketState(r.ownerId, r.seq, r.pos, r.vel, r.alive));
+                for (auto &g : hostGrenades) {
+                    if (g.alive) transport->Broadcast(MakeGrenadeState(g.ownerId, g.seq, g.pos, g.vel, true));
                 }
-                hostRockets.erase(std::remove_if(hostRockets.begin(), hostRockets.end(),
-                                                 [](const HostRocket &r) { return !r.alive; }),
-                                  hostRockets.end());
+                hostGrenades.erase(std::remove_if(hostGrenades.begin(), hostGrenades.end(),
+                                                  [](const HostGrenade &g) { return !g.alive; }),
+                                   hostGrenades.end());
             }
 
             // Sweep disconnected clients (steam close / LAN silence / explicit detection).
@@ -3335,15 +3403,26 @@ void main()
         if (state == AppState::InGame) {
             // Mouse look. While driving, the mouse orbits the chase camera
             // around the car instead of turning the (seated) player.
+            // Aim down sights (RMB): smooth blend, slower look while aimed.
+            {
+                bool wantAds = IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && IsCursorHidden() &&
+                               !consoleOpen && localAlive && drivingVehicle < 0 &&
+                               (localWeapon == WeaponId::M4 || localWeapon == WeaponId::Pistol ||
+                                localWeapon == WeaponId::Sniper);
+                float adsTarget = wantAds ? 1.0f : 0.0f;
+                adsAmount += (adsTarget - adsAmount) * (1.0f - std::exp(-11.0f * dt));
+                if (adsAmount < 0.001f) adsAmount = 0.0f;
+            }
             if (IsCursorHidden() && !consoleOpen) {
                 Vector2 md = GetMouseDelta();
+                float sensMul = 1.0f - 0.55f * adsAmount;
                 if (drivingVehicle >= 0) {
                     orbitYaw = ClampF(orbitYaw + md.x * kLookSens * settings.mouseSens, -2.8f, 2.8f);
                     orbitPitch = ClampF(orbitPitch + md.y * kLookSens * settings.mouseSens * 0.7f,
                                         -0.15f, 0.85f);
                 } else {
-                    localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens);
-                    localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens,
+                    localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens * sensMul);
+                    localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens * sensMul,
                                              -1.45f, 1.45f);
                 }
             }
@@ -3684,13 +3763,14 @@ void main()
             if (localAlive && !chatting && !consoleOpen) {
                 if (IsKeyPressed(KEY_ONE)) SwitchWeapon(WeaponId::M4);
                 else if (IsKeyPressed(KEY_TWO)) SwitchWeapon(WeaponId::Pistol);
-                else if (IsKeyPressed(KEY_THREE)) SwitchWeapon(WeaponId::Katana);
-                else if (IsKeyPressed(KEY_FOUR)) SwitchWeapon(WeaponId::Rpg);
+                else if (IsKeyPressed(KEY_THREE)) SwitchWeapon(WeaponId::Knife);
+                else if (IsKeyPressed(KEY_FOUR)) SwitchWeapon(WeaponId::Sniper);
+                else if (IsKeyPressed(KEY_FIVE)) SwitchWeapon(WeaponId::Grenade);
                 float wheel = GetMouseWheelMove();
                 if (wheel != 0.0f) {
-                    WeaponId owned[4] = {WeaponId::M4, WeaponId::Pistol, WeaponId::Katana,
-                                         WeaponId::Rpg};
-                    int count = hasRpg ? 4 : 3;
+                    WeaponId owned[5] = {WeaponId::M4, WeaponId::Pistol, WeaponId::Knife,
+                                         WeaponId::Grenade, WeaponId::Sniper};
+                    int count = hasSniper ? 5 : 4;
                     int cur = 0;
                     for (int i = 0; i < count; i++)
                         if (owned[i] == localWeapon) cur = i;
@@ -3715,9 +3795,9 @@ void main()
                               drivingVehicle < 0 &&
                               localAlive && !chatting && !consoleOpen && reloadTimer <= 0.0f;
                 if (firing && fireCooldown <= 0.0f) {
-                    if (localWeapon == WeaponId::Rpg) {
-                        if (localRockets > 0) {
-                            FireRocket();
+                    if (localWeapon == WeaponId::Grenade) {
+                        if (localGrenades > 0) {
+                            ThrowGrenade();
                             emptyClickCool = false;
                         } else if (!emptyClickCool) {
                             emptyClickCool = true;
@@ -3725,7 +3805,7 @@ void main()
                             if (IsAudioDeviceReady()) sfx.Play(sfx.empty, settings.volume, 1.0f);
                             if (now - dryToastAt > 3.0) {
                                 dryToastAt = now;
-                                AddToast("No rockets left! The RPG respawns at the centre.", 2);
+                                AddToast("No grenades left!", 2);
                             }
                         }
                     } else if (def.magSize == 0 || CurAmmo() > 0) {
@@ -3783,23 +3863,25 @@ void main()
             if (now - it->second > 2.0) it = recentOwnShots.erase(it);
             else ++it;
         }
-        // Client rocket visuals: dead-reckoning between host updates + smoke.
-        for (auto &kv : rocketsFx) {
-            RocketFx &r = kv.second;
-            r.pos += r.vel * dt;
-            r.age += dt;
-            if (particles.size() < 380) {
-                Particle sm;
-                sm.pos = r.pos;
-                sm.vel = Vec3{0, 0.4f, 0};
-                sm.life = sm.maxLife = 0.5f;
-                sm.color = Color{150, 148, 145, 255};
-                sm.size = 0.14f;
-                particles.push_back(sm);
+        // Client grenade visuals: gravity dead-reckoning between host updates.
+        for (auto &kv : grenadesFx) {
+            GrenadeFx &g = kv.second;
+            g.vel.y -= kGrenadeGravity * dt;
+            g.pos += g.vel * dt;
+            g.age += dt;
+            if (g.vel.y < 0.0f) {
+                RayHit gh = RaycastMap(map, g.pos + Vec3{0, 0.3f, 0}, {0, -1, 0}, 0.45f);
+                if (gh.hit) {
+                    g.pos.y = gh.point.y + 0.08f;
+                    g.vel.y = -g.vel.y * kGrenadeBounce;
+                    g.vel.x *= 0.7f;
+                    g.vel.z *= 0.7f;
+                    if (std::abs(g.vel.y) < 1.0f) g.vel.y = 0.0f;
+                }
             }
         }
-        for (auto it = rocketsFx.begin(); it != rocketsFx.end();) {
-            if (it->second.age > 5.0f) it = rocketsFx.erase(it);
+        for (auto it = grenadesFx.begin(); it != grenadesFx.end();) {
+            if (it->second.age > kGrenadeFuseSeconds + 0.8f) it = grenadesFx.erase(it);
             else ++it;
         }
         shakeAmp = std::max(0.0f, shakeAmp - dt * 1.8f);
@@ -3827,6 +3909,34 @@ void main()
             e.renderYaw = AngleDamp(e.renderYaw, e.body.yaw, 11.0f, dt);
             e.leanVal += (static_cast<float>(e.netLean) / 100.0f - e.leanVal) *
                          (1.0f - std::exp(-8.0f * dt));
+            // Third-person FBX weapon clone: rebuild when the held weapon or
+            // the loaded viewmodel changed; animate locomotion from velocity.
+            if (vmClonesDirty) {
+                e.weaponClone.Unload();
+                e.cloneReady = false;
+                e.cloneWeapon = WeaponId::Count;
+            }
+            if (e.cloneWeapon != e.weapon) {
+                e.weaponClone.Unload();
+                e.cloneReady = false;
+                e.cloneWeapon = e.weapon;
+            }
+            if (!e.cloneReady && e.alive && LengthSq(e.body.pos - localBody.pos) < 150.0f * 150.0f) {
+                const FbxViewmodel &svm = viewmodels[static_cast<size_t>(e.weapon)];
+                if (svm.ready && e.weaponClone.Build(svm.model)) e.cloneReady = true;
+            }
+            if (e.cloneReady && e.alive) {
+                const FbxViewmodel &svm = viewmodels[static_cast<size_t>(e.weapon)];
+                if (svm.ready) {
+                    FbxAnimPlayer &cp = e.weaponClone.player;
+                    float hSpd = std::sqrt(e.body.vel.x * e.body.vel.x + e.body.vel.z * e.body.vel.z);
+                    cp.wantsMoving = hSpd > 0.8f;
+                    cp.wantsSprint = hSpd > 8.2f;
+                    cp.wantsAirborne = !e.body.grounded && !e.body.swimming;
+                    cp.wantsAds = false;
+                    e.weaponClone.UpdatePose(svm.model, dt);
+                }
+            }
             // Other players'/bots' footsteps: deliberately quiet and short-range
             // so the soundscape stays undisturbed (own steps are much clearer).
             if (state == AppState::InGame && !paused && e.alive && (isHost || e.posKnown)) {
@@ -3850,6 +3960,7 @@ void main()
                 }
             }
         }
+        vmClonesDirty = false;
 
         for (Vehicle &v : vehicles) {
             v.renderPos = LerpVec(v.renderPos, v.pos, 1.0f - std::exp(-6.0f * dt));
@@ -3938,7 +4049,7 @@ void main()
             cam.target = ToRay(camPos + camFwd);
             cam.up = ToRay(Normalize(Vec3{0, 1, 0} * std::cos(camRoll) -
                                      rightNow * std::sin(camRoll)));
-            cam.fovy = 75.0f;
+            cam.fovy = 75.0f + (WeaponDefOf(localWeapon).adsFov - 75.0f) * adsAmount;
         }
         Vec3 camRight = Normalize(Cross(camFwd, Vec3{0, 1, 0}));
         if (LengthSq(camRight) < 0.01f) camRight = {1, 0, 0};
@@ -4140,19 +4251,39 @@ void main()
                 } else {
                     DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
                 }
-                // Gun (model depends on the weapon they hold).
+                // Gun: the FBX third-person clone when a viewmodel is loaded
+                // for this weapon, otherwise the box fallback below.
                 Vec3 gunC = feet + fwd * 0.42f + Vec3{0, e.body.crouch ? 1.18f : 1.38f, 0} + right * 0.18f;
-                if (e.weapon == WeaponId::Katana) {
-                    DrawBoxOriented(gunC, yaw, e.body.pitch - 0.4f, {0.045f, 0.09f, 0.9f},
-                                    Color{205, 212, 224, 255});
-                } else if (e.weapon == WeaponId::Rpg) {
-                    DrawBoxOriented(gunC, yaw, e.body.pitch, {0.16f, 0.16f, 1.05f}, Color{74, 84, 62, 255});
-                } else if (e.weapon == WeaponId::Pistol) {
-                    DrawBoxOriented(gunC, yaw, e.body.pitch, {0.08f, 0.12f, 0.42f}, Color{48, 50, 56, 255});
-                } else {
-                    DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.13f, 0.78f}, Color{38, 40, 46, 255});
+                bool drewClone = false;
+                if (e.cloneReady && e.cloneWeapon == e.weapon &&
+                    e.weapon < WeaponId::Count) {
+                    const FbxViewmodel &svm = viewmodels[static_cast<size_t>(e.weapon)];
+                    if (svm.ready) {
+                        float sc = e.weapon == WeaponId::Sniper ? 0.38f
+                                   : e.weapon == WeaponId::Pistol  ? 0.50f
+                                   : e.weapon == WeaponId::Knife   ? 0.50f
+                                   : e.weapon == WeaponId::Grenade ? 0.45f
+                                                                   : 0.42f;
+                        e.weaponClone.Draw(FbxThirdPersonPlacement(feet, yaw, e.body.pitch, sc));
+                        drewClone = true;
+                    }
                 }
-                if (e.muzzle > 0.0f && e.weapon != WeaponId::Katana) {
+                if (!drewClone) {
+                    if (e.weapon == WeaponId::Knife) {
+                        DrawBoxOriented(gunC, yaw, e.body.pitch - 0.4f, {0.045f, 0.09f, 0.9f},
+                                        Color{205, 212, 224, 255});
+                    } else if (e.weapon == WeaponId::Sniper) {
+                        DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.14f, 1.15f}, Color{30, 32, 38, 255});
+                    } else if (e.weapon == WeaponId::Grenade) {
+                        DrawBoxOriented(gunC + fwd * 0.1f, yaw, e.body.pitch, {0.09f, 0.13f, 0.16f},
+                                        Color{74, 84, 62, 255});
+                    } else if (e.weapon == WeaponId::Pistol) {
+                        DrawBoxOriented(gunC, yaw, e.body.pitch, {0.08f, 0.12f, 0.42f}, Color{48, 50, 56, 255});
+                    } else {
+                        DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.13f, 0.78f}, Color{38, 40, 46, 255});
+                    }
+                }
+                if (e.muzzle > 0.0f && e.weapon != WeaponId::Knife && e.weapon != WeaponId::Grenade) {
                     Vec3 tip = gunC + fwd * 0.45f + Vec3{0, 0.05f, 0};
                     DrawBoxOriented(tip, yaw, e.body.pitch, {0.07f, 0.3f, 0.12f}, Color{255, 190, 80, 255});
                     DrawBoxOriented(tip, yaw, e.body.pitch, {0.3f, 0.07f, 0.12f}, Color{255, 225, 140, 255});
@@ -4160,27 +4291,25 @@ void main()
             }
         }
 
-        // RPG pickup bobbing over the centre platform.
-        if (rpgAvailable) {
-            Vec3 base = kRpgPickupPos;
+        // Sniper pickup bobbing over the centre platform.
+        if (sniperAvailable) {
+            Vec3 base = kSniperPickupPos;
             DrawCube(ToRay(base + Vec3{0, 0.03f, 0}), 1.7f, 0.05f, 1.7f, Color{255, 190, 60, 130});
             float bob = std::sin(static_cast<float>(now) * 2.4f) * 0.07f;
             Vec3 pc = base + Vec3{0, 0.62f + bob, 0};
             float spin = static_cast<float>(now) * 1.4f;
-            DrawBoxOriented(pc, spin, 0.3f, {0.17f, 0.17f, 1.2f}, Color{74, 84, 62, 255});
-            DrawBoxOriented(pc + Vec3{0, 0.02f, 0}, spin, 0.3f, {0.13f, 0.13f, 0.3f},
-                            Color{150, 70, 55, 255});
+            DrawBoxOriented(pc, spin, 0.3f, {0.11f, 0.15f, 1.55f}, Color{32, 34, 40, 255});
+            DrawBoxOriented(pc + Vec3{0, 0.13f, 0.05f}, spin, 0.3f, {0.06f, 0.07f, 0.42f},
+                            Color{20, 22, 26, 255});
         }
-        // Rockets in flight.
-        for (auto &kv : rocketsFx) {
-            const RocketFx &r = kv.second;
-            float len = Length(r.vel);
-            if (len < 0.01f) continue;
-            float ryaw = std::atan2(r.vel.x, -r.vel.z);
-            float rpitch = std::asin(ClampF(r.vel.y / len, -1.0f, 1.0f));
-            DrawBoxOriented(r.pos, ryaw, rpitch, {0.15f, 0.15f, 0.6f}, Color{96, 102, 86, 255});
-            DrawBoxOriented(r.pos - r.vel / len * 0.42f, ryaw, rpitch, {0.17f, 0.17f, 0.3f},
-                            Color{255, 150, 60, 255});
+        // Grenades in flight (tumbling olive body).
+        for (auto &kv : grenadesFx) {
+            const GrenadeFx &g = kv.second;
+            float spin = g.age * 9.0f;
+            DrawBoxOriented(g.pos, spin, spin * 0.7f, {0.09f, 0.15f, 0.09f}, Color{66, 76, 54, 255});
+            float blink = std::sin(static_cast<float>(now) * 22.0f) > 0.0f ? 1.0f : 0.25f;
+            DrawCube(ToRay(g.pos + Vec3{0, 0.09f, 0}), 0.045f, 0.045f, 0.045f,
+                     Color{static_cast<uint8_t>(230 * blink), 60, 40, 255});
         }
         }; // DrawSolidWorld
 
@@ -4383,9 +4512,9 @@ void main()
             if (vm.ready) {
                 usedFbx = true;
                 float extraYaw = 0.0f, extraPitch = 0.0f, extraRoll = 0.0f;
-                if (localWeapon == WeaponId::Katana && vm.player.swingAnim < 0 && swingTimer > 0.0f) {
+                if (localWeapon == WeaponId::Knife && vm.player.swingAnim < 0 && swingTimer > 0.0f) {
                     // No swing animation in the pack: swing procedurally.
-                    float swing = 1.0f - swingTimer / WeaponDefOf(WeaponId::Katana).fireInterval;
+                    float swing = 1.0f - swingTimer / WeaponDefOf(WeaponId::Knife).fireInterval;
                     float chop = std::sin(swing * 3.14159f);
                     extraYaw = -chop * 0.7f;
                     extraPitch = -chop * 0.4f;
@@ -4393,6 +4522,7 @@ void main()
                 }
                 Vec3 origin = gunBase + camRight * settings.vmOffsetX +
                               camUp * settings.vmOffsetY + camFwd * settings.vmOffsetZ;
+                origin = origin * (1.0f - adsAmount) + (camPos + camFwd * 0.35f) * adsAmount;
                 FbxViewmodelTune tune;
                 tune.yawDeg = settings.vmYawDeg;
                 tune.pitchDeg = settings.vmPitchDeg;
@@ -4401,14 +4531,22 @@ void main()
                 Matrix placement = FbxViewmodelPlacement(ToRay(origin), ToRay(camRight),
                                                          ToRay(camUp), ToRay(-camFwd), tune,
                                                          extraYaw, extraPitch, extraRoll);
+                {
+                    float lhSpd = std::sqrt(localBody.vel.x * localBody.vel.x +
+                                            localBody.vel.z * localBody.vel.z);
+                    vm.player.wantsMoving = lhSpd > 0.8f && localBody.grounded;
+                    vm.player.wantsSprint = lhSpd > 8.0f;
+                    vm.player.wantsAirborne = !localBody.grounded && !localBody.swimming;
+                    vm.player.wantsAds = adsAmount > 0.5f;
+                }
                 vm.UpdatePose(state == AppState::InGame ? dt : 0.0f);
                 vm.Draw(placement);
             }
             if (usedFbx) {
                 // FBX model drawn above; boxes skipped.
-            } else if (localWeapon == WeaponId::Katana) {
+            } else if (localWeapon == WeaponId::Knife) {
                 float swing = swingTimer > 0.0f
-                                  ? 1.0f - swingTimer / WeaponDefOf(WeaponId::Katana).fireInterval
+                                  ? 1.0f - swingTimer / WeaponDefOf(WeaponId::Knife).fireInterval
                                   : 0.0f;
                 float chop = swing > 0.0f ? std::sin(swing * 3.14159f) : 0.0f;
                 Vec3 bladeC = gunBase + camFwd * 0.35f + camRight * (chop * 0.22f) +
@@ -4417,15 +4555,25 @@ void main()
                                 {0.035f, 0.09f, 0.95f}, Color{205, 212, 224, 255});
                 DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.05f, 0.06f, 0.22f},
                                 Color{70, 50, 40, 255});
-            } else if (localWeapon == WeaponId::Rpg) {
-                DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.17f, 0.17f, 1.05f},
-                                Color{74, 84, 62, 255});
-                Vec3 warhead = gunBase + camFwd * 0.62f + camUp * 0.02f;
-                DrawBoxOriented(warhead, localBody.yaw, pitch, {0.13f, 0.13f, 0.3f},
-                                Color{150, 70, 55, 255});
-                Vec3 sightC = gunBase + camUp * 0.14f - camFwd * 0.1f;
-                DrawBoxOriented(sightC, localBody.yaw, pitch, {0.03f, 0.08f, 0.05f},
-                                Color{220, 70, 60, 255});
+            } else if (localWeapon == WeaponId::Sniper) {
+                DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.09f, 0.13f, 1.15f}, gunCol);
+                Vec3 barrelC = gunBase + camFwd * 0.72f + camUp * 0.02f;
+                DrawBoxOriented(barrelC, localBody.yaw, pitch, {0.04f, 0.04f, 0.3f}, accent);
+                Vec3 scopeC = gunBase + camUp * 0.13f - camFwd * 0.08f;
+                DrawBoxOriented(scopeC, localBody.yaw, pitch, {0.055f, 0.055f, 0.34f},
+                                Color{24, 26, 30, 255});
+                Vec3 magC = gunBase - camFwd * 0.04f - camUp * 0.14f;
+                DrawBoxOriented(magC, localBody.yaw, pitch + 0.18f, {0.055f, 0.2f, 0.09f}, accent);
+            } else if (localWeapon == WeaponId::Grenade) {
+                float wind = swingTimer > 0.0f
+                                 ? std::sin((1.0f - swingTimer / WeaponDefOf(WeaponId::Grenade).fireInterval) *
+                                            3.14159f)
+                                 : 0.0f;
+                Vec3 handG = gunBase + camFwd * (0.18f + wind * 0.22f) + camUp * (wind * 0.16f - 0.05f);
+                DrawBoxOriented(handG, localBody.yaw, pitch, {0.09f, 0.15f, 0.09f},
+                                Color{66, 76, 54, 255});
+                Vec3 pinC = handG + camUp * 0.09f;
+                DrawBoxOriented(pinC, localBody.yaw, pitch, {0.02f, 0.05f, 0.02f}, accent);
             } else if (localWeapon == WeaponId::Pistol) {
                 DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.075f, 0.14f, 0.4f}, gunCol);
                 Vec3 barrelC = gunBase + camFwd * 0.26f + camUp * 0.03f;
@@ -4444,7 +4592,7 @@ void main()
                                 Color{220, 70, 60, 255});
             }
             if (muzzleTimer > 0.0f) {
-                Vec3 tip = gunBase + camFwd * (localWeapon == WeaponId::Rpg ? 0.8f : 0.55f);
+                Vec3 tip = gunBase + camFwd * (localWeapon == WeaponId::Sniper ? 0.85f : 0.55f);
                 float s = 0.16f + static_cast<float>(rand() % 100) / 500.0f;
                 DrawBoxOriented(tip, localBody.yaw, localBody.pitch, {0.05f, s * 1.6f, 0.1f},
                                 Color{255, 195, 90, 255});
@@ -4610,14 +4758,14 @@ void main()
                     }
                 }
 
-                // Crosshair (hidden while driving - no shooting from cars).
-                if (drivingVehicle < 0) {
+                // Crosshair (hidden while driving / scoped - no shooting from cars).
+                if (drivingVehicle < 0 && adsAmount < 0.65f) {
                 float spd = std::sqrt(localBody.vel.x * localBody.vel.x +
                                       localBody.vel.z * localBody.vel.z);
                 float gap = 7.0f + spd * 1.6f + recoil * 7.0f + bloom * 260.0f;
                 float lenC = 9.0f;
                 Color cc{240, 246, 255, 235};
-                if (localWeapon != WeaponId::Katana) {
+                if (localWeapon != WeaponId::Knife) {
                     DrawLineEx({cx - gap - lenC, cy}, {cx - gap, cy}, 2.0f, cc);
                     DrawLineEx({cx + gap, cy}, {cx + gap + lenC, cy}, 2.0f, cc);
                     DrawLineEx({cx, cy - gap - lenC}, {cx, cy - gap}, 2.0f, cc);
@@ -4632,6 +4780,24 @@ void main()
                     DrawLineEx({cx - d2, cy + d2}, {cx - d1, cy + d1}, 2.5f, hm);
                     DrawLineEx({cx + d1, cy + d1}, {cx + d2, cy + d2}, 2.5f, hm);
                 }
+                }
+                // Sniper scope overlay while fully aimed.
+                if (localAlive && drivingVehicle < 0 && localWeapon == WeaponId::Sniper &&
+                    adsAmount > 0.6f) {
+                    float scr = std::min(sw, sh) * 0.40f;
+                    Color dk{4, 5, 7, static_cast<uint8_t>(242.0f * adsAmount)};
+                    DrawRectangle(0, 0, static_cast<int>(sw), static_cast<int>(cy - scr), dk);
+                    DrawRectangle(0, static_cast<int>(cy + scr), static_cast<int>(sw),
+                                  static_cast<int>(sh - cy - scr), dk);
+                    DrawRectangle(0, static_cast<int>(cy - scr), static_cast<int>(cx - scr),
+                                  static_cast<int>(scr * 2.0f), dk);
+                    DrawRectangle(static_cast<int>(cx + scr), static_cast<int>(cy - scr),
+                                  static_cast<int>(sw - cx - scr),
+                                  static_cast<int>(scr * 2.0f), dk);
+                    Color ln{15, 16, 18, static_cast<uint8_t>(255.0f * adsAmount)};
+                    DrawCircleLinesV({cx, cy}, scr, ln);
+                    DrawLineEx({cx - scr, cy}, {cx + scr, cy}, 2.0f, ln);
+                    DrawLineEx({cx, cy - scr}, {cx, cy + scr}, 2.0f, ln);
                 }
                 if (lastDamageAge < 1.4f) {
                     float a = lastDamageRelAngle;
@@ -4688,44 +4854,44 @@ void main()
             // Ammo + weapon slots (bottom-right).
             {
                 const WeaponDef &def = WeaponDefOf(localWeapon);
-                float bw = 200;
+                float bw = 284;
                 float bx = sw - bw - 22, by = sh - 92;
-                // Weapon slots: 1 M4 / 2 Pistol / 3 Katana / 4 RPG.
-                const char *slotNames[4] = {"1 M4", "2 PIS", "3 KAT", "4 RPG"};
-                for (int sIdx = 0; sIdx < 4; sIdx++) {
-                    bool owned = sIdx < 3 || hasRpg;
+                // Weapon slots: 1 M4 / 2 Pistol / 3 Knife / 4 Sniper / 5 Grenade.
+                const char *slotNames[5] = {"1 M4", "2 PIS", "3 KNF", "4 SNR", "5 GRN"};
+                for (int sIdx = 0; sIdx < 5; sIdx++) {
+                    bool owned = sIdx != 3 || hasSniper;
                     bool active = static_cast<int>(localWeapon) == sIdx;
-                    float sx = bx + static_cast<float>(sIdx) * 51.0f;
+                    float sx = bx + static_cast<float>(sIdx) * 56.0f;
                     Color sbg = active ? Color{205, 155, 65, 230}
                                        : (owned ? Color{30, 36, 46, 200} : Color{18, 20, 26, 150});
                     Color stx = active ? Color{25, 20, 10, 255}
                                        : (owned ? Color{200, 210, 225, 255} : Color{110, 120, 135, 255});
-                    DrawRectangle(static_cast<int>(sx), static_cast<int>(by - 30), 47, 24, sbg);
+                    DrawRectangle(static_cast<int>(sx), static_cast<int>(by - 30), 52, 24, sbg);
                     int tw2 = MeasureText(slotNames[sIdx], 14);
-                    DrawText(slotNames[sIdx], static_cast<int>(sx + (47 - tw2) * 0.5f),
+                    DrawText(slotNames[sIdx], static_cast<int>(sx + (52 - tw2) * 0.5f),
                              static_cast<int>(by - 25), 14, stx);
                 }
                 DrawRectangle(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw), 66,
                               Color{14, 17, 22, 185});
                 DrawRectangleLines(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw),
                                    66, Color{120, 135, 160, 160});
-                if (localWeapon == WeaponId::Katana) {
-                    DrawText("KATANA", static_cast<int>(bx + 14), static_cast<int>(by + 8), 30,
+                if (localWeapon == WeaponId::Knife) {
+                    DrawText("KNIFE", static_cast<int>(bx + 14), static_cast<int>(by + 8), 30,
                              Color{245, 248, 252, 255});
-                    DrawText("MELEE - CLICK TO SWING", static_cast<int>(bx + 14),
+                    DrawText("MELEE - CLICK TO STAB", static_cast<int>(bx + 14),
                              static_cast<int>(by + 44), 14, Color{170, 185, 205, 255});
-                } else if (localWeapon == WeaponId::Rpg) {
-                    DrawText("RPG", static_cast<int>(bx + 14), static_cast<int>(by + 10), 24,
+                } else if (localWeapon == WeaponId::Grenade) {
+                    DrawText("GRENADE", static_cast<int>(bx + 14), static_cast<int>(by + 10), 24,
                              Color{240, 200, 90, 255});
-                    char rbuf[32];
-                    std::snprintf(rbuf, sizeof(rbuf), "%d", localRockets);
-                    int rw = MeasureText(rbuf, 38);
-                    DrawText(rbuf, static_cast<int>(bx + bw - 24 - rw), static_cast<int>(by + 6), 38,
+                    char gbuf[32];
+                    std::snprintf(gbuf, sizeof(gbuf), "%d", localGrenades);
+                    int gw = MeasureText(gbuf, 38);
+                    DrawText(gbuf, static_cast<int>(bx + bw - 24 - gw), static_cast<int>(by + 6), 38,
                              Color{245, 248, 252, 255});
-                    DrawText("ROCKETS", static_cast<int>(bx + 14), static_cast<int>(by + 42), 15,
-                             Color{170, 185, 205, 255});
-                    if (localRockets <= 0)
-                        DrawText("OUT!", static_cast<int>(bx + 76), static_cast<int>(by + 42), 15,
+                    DrawText("THROWN - CLICK TO TOSS", static_cast<int>(bx + 14),
+                             static_cast<int>(by + 42), 15, Color{170, 185, 205, 255});
+                    if (localGrenades <= 0)
+                        DrawText("OUT!", static_cast<int>(bx + 196), static_cast<int>(by + 42), 15,
                                  Color{245, 90, 80, 255});
                 } else {
                     char ammoBuf[32];

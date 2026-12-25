@@ -17,15 +17,17 @@ offline mode with bots so it is always immediately playable.
 - **First-person shooter** — mouse-look, WASD movement, sprint, jump, crouch,
   auto-step stairs, reload, recoil/bob viewmodel, tracers, impact particles,
   hitmarker + kill confirm, damage direction indicator.
-- **Four weapons** — M4 carbine (full-auto, 30 rounds), pistol (12 rounds,
-  harder hitting), katana (silent melee slash) and an **RPG** that spawns at the
-  centre platform: grab it for 3 rockets (host-validated projectiles with splash
-  damage and knockback — rocket jumping works). Death drops the RPG; it respawns
-  at the centre after 20 s. Switch with `1`–`4` or the mouse wheel.
+- **Five weapons** — M4 carbine (full-auto, 30 rounds), pistol (12 rounds,
+  harder hitting), knife (silent melee stab), a **sniper rifle** that spawns at
+  the centre platform (5 rounds, huge damage, wild hip-fire — hold `RMB` to
+  scope in with a tight zoom; death drops it, it respawns at the centre after
+  20 s), and **grenades** (3 carried, click to throw: gravity, bounce, 2.5 s
+  fuse, splash damage + knockback — grenade jumping works). Everyone respawns
+  with the M4, pistol, knife and 3 grenades. Switch with `1`–`5` or the wheel.
 - **Half-Life style movement** — Quake/HL air-accelerate + ground-friction skip:
   hold jump and strafe to bunny-hop and build speed past walk speed.
 - **Directional shadows** — real-time PCF shadow mapping (custom shader on the
-  raylib shadowmap technique) so blocks, players and rockets cast shadows; falls
+  raylib shadowmap technique) so blocks, players and grenades cast shadows; falls
   back to flat lighting + blob shadows on GPUs where shaders fail.
 - **Realistic graphics mode (off by default)** — enable in Settings (or the
   pause menu) for procedurally generated detail textures on the ground, walls,
@@ -58,7 +60,7 @@ offline mode with bots so it is always immediately playable.
   chest-high barriers (full cover when crouched), concrete pillars and a raised
   central platform with stairs. 8 spawn points, farthest-from-enemy respawn picks.
 - **Generated shooting sound** — the gunshot (and hit/kill/reload/empty/spawn/pistol/
-  katana/rocket/explosion/pickup cues)
+  knife/sniper/throw/explosion/pickup cues)
   is synthesised sample-by-sample: high-frequency crack + low-passed noise body +
   pitch-dropping thump + mechanism click. The **M4** gets a Squad-style action
   sequence between shots — muzzle crack, bolt-carrier rear clack, buffer-spring
@@ -72,9 +74,9 @@ offline mode with bots so it is always immediately playable.
   `third_party/raygui/`). The in-game HUD shows crosshair, health bar, ammo/reload,
   killfeed, chat, scoreboard (Tab), compass, minimap, damage vignette and respawn timer.
 - **Toast notifications** — top-centre popups for connection problems, timeouts,
-  RPG pickups/respawns and other info/warning/error events (colour-coded, auto-fading).
+  sniper pickups/respawns and other info/warning/error events (colour-coded, auto-fading).
 - **Developer console** — press `` ` `` in game for a cheat console (`help` lists
-  commands): `noclip` fly mode, `god`, `notarget`, `give rpg`/`give ammo`, `heal`,
+  commands): `noclip` fly mode, `god`, `notarget`, `give sniper`/`give ammo`, `heal`,
   `kill`, `addbot`. Host-authoritative cheats require host/offline; `noclip` is local.
   Up/Down arrows recall command history.
 - **Chat for real players only** — `T` chats with other humans; bots never send or
@@ -115,7 +117,8 @@ offline mode with bots so it is always immediately playable.
 | `R` | Reload |
 | `Shift` | Sprint |
 | `Space` | Jump (hold + strafe to bunny-hop) |
-| `1` `2` `3` `4` / wheel | Switch weapon: M4 / pistol / katana / RPG |
+| `1` `2` `3` `4` `5` / wheel | Switch weapon: M4 / pistol / knife / sniper / grenade |
+| `RMB` (hold) | Aim down sights (sniper scopes in fully) |
 | `Ctrl` / `C` | Crouch |
 | `T` | Chat (online, real players only) |
 | `Tab` (hold) | Scoreboard |
@@ -134,14 +137,20 @@ Without any files present the game looks exactly as before (box viewmodels).
 
 ### Adding a pack
 
-Put one rigged scene per weapon in `assets/models/viewmodels/`:
+Put one rigged scene per weapon in `assets/models/` (the usual FPS-pack
+layout below works out of the box; `assets/models/viewmodels/<name>.fbx`
+and `models/...` are searched too, as fallback):
 
 | File | Weapon |
 |---|---|
 | `m4.fbx` | M4 |
 | `pistol.fbx` | pistol |
-| `katana.fbx` | katana |
-| `rpg.fbx` | RPG |
+| `knife.fbx` | knife (legacy `katana.fbx` also found) |
+| `sniper.fbx` | sniper (legacy `rpg.fbx` also found) |
+| `grenade.fbx` or `throwable_grenade.fbx` | grenade throw |
+
+The same model also appears **in the hands of remote players and bots**
+(third-person), animated with the same stacks (shoot/swing/throw/movement).
 
 Each file should contain the arms + weapon meshes, their shared skeleton and
 the animation stacks. Diffuse textures are picked up automatically: embedded
@@ -156,18 +165,26 @@ Animation stacks are matched **by name** (case-insensitive substring):
 |---|---|
 | idle (looping) | `idle`, `default`, `neutral`, `stand` |
 | shoot / fire | `shoot`, `shot`, `fire` |
+| aim down sights (looping) | `ads`, `aim`, `scope`, `sight` |
+| ADS fire | both of the above (`aim ... fire`, `*_ads_shoot`, ...) |
 | reload | `reload` |
-| equip | `equip`, `draw`, `raise`, `switch`, `deploy` |
-| katana swing | `swing`, `slash`, `attack`, `chop`, `stab` |
+| draw / equip | `equip`, `draw`, `raise`, `switch`, `deploy` |
+| holster | `holster`, `putaway`, `put away`, `lower` |
+| melee / knife attack | `melee`, `swing`, `slash`, `attack`, `chop`, `stab`, `knife` |
+| grenade throw | `throw`, `toss`, `grenade` |
+| walk / run / jump (loops) | `walk` / `run`, `sprint` / `jump`, `leap` |
 
-If there is no `idle`-named stack, the first stack loops as idle. One-shots
-(shoot/reload/equip) play once on the matching action and fall back to idle.
-For the katana without a swing animation the swing is procedural.
+Matching is most-specific-first, so e.g. `Aim Down Sight Fire` is the scoped
+shot (not the plain shot) and `Melee attack` is the knife swing. If there is
+no `idle`-named stack, the first stack loops as idle. One-shots (shoot /
+reload / equip / throw / melee) play once on the matching action and fall
+back to the loop layer (idle/ADS/walk/run/jump by movement state). For the
+knife without a swing animation the swing is procedural.
 
 ### Console commands (`` ` ``)
 
 ```text
-viewmodel                              status of all four weapons + tune
+viewmodel                              status of all five weapons + tune
 loadviewmodel m4 C:\packs\fps\rifle.fbx   load any path (saved to save.cfg)
 unloadviewmodel m4 | all               back to the box viewmodel
 vm_anim                                list the current weapon's animations
@@ -185,14 +202,14 @@ every pack assumes a slightly different origin.
 
 ### Notes and limits
 
-- First-person viewmodel for the **local** player only; remote players/bots
-  keep their current appearance.
+- The pack is used for the local first-person viewmodel **and** as a
+  third-person weapon clone in other players'/bots' hands.
 - Top-4 bone influences per vertex; one skin deformer per mesh (the first);
   blend shapes and vertex-cache (`.fbxcache`) deformation are not evaluated.
 - Bring your own pack: only import FBX files you have the rights to use.
-- Android: the files must exist under `assets/models/viewmodels/` at APK
-  build time to be bundled (or use embedded textures), since the game can
-  only read plain files on device.
+- Android: the files must exist under `assets/models/` at APK build time to
+  be bundled (or use embedded textures), since the game can only read plain
+  files on device.
 
 ## Building
 
@@ -277,7 +294,7 @@ src/net/transport_steam.*     Steamworks: matchmaking lobbies + NetworkingSocket
 src/net/transport_lan.*       Fallback UDP transport + broadcast discovery
 tests/core_tests.cpp          Headless tests for the core (185 checks)
 tools/gen_sounds.py           Generates assets/sfx/*.wav
-assets/sfx/*.wav              Generated gunshot/M4-cycle/footsteps/hit/kill/reload/empty/spawn/pistol/katana/rocket/explosion/pickup sounds
+assets/sfx/*.wav              Generated gunshot/M4-cycle/footsteps/hit/kill/reload/empty/spawn/pistol/knife/sniper/throw/explosion/pickup sounds
 third_party/raygui/           Vendored raygui 5.0 (MIT)
 ```
 

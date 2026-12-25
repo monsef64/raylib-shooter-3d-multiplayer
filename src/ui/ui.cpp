@@ -36,7 +36,7 @@ bool BigButton(float x, float y, float w, const char *text) {
 void DrawControlsHint(float x, float y) {
     const char *lines[] = {
         "WASD move      Mouse look     LMB fire",
-        "1/2/3/4 weapons  Wheel switch  R reload",
+        "1-5 weapons  Wheel switch  R reload  RMB aim",
         "Shift sprint   Ctrl crouch    Hold Space: bhop",
         "` console      T chat         Tab scores     Esc pause",
     };

@@ -43,8 +43,9 @@ bool Settings::Load(const std::string &path) {
             else if (key == "key_interact") interactKey = std::stoi(val);
             else if (key == "viewmodel_m4") viewmodelM4 = val;
             else if (key == "viewmodel_pistol") viewmodelPistol = val;
-            else if (key == "viewmodel_katana") viewmodelKatana = val;
-            else if (key == "viewmodel_rpg") viewmodelRpg = val;
+            else if (key == "viewmodel_knife" || key == "viewmodel_katana") viewmodelKnife = val;
+            else if (key == "viewmodel_sniper" || key == "viewmodel_rpg") viewmodelSniper = val;
+            else if (key == "viewmodel_grenade") viewmodelGrenade = val;
             else if (key == "vm_offset_x") vmOffsetX = std::stof(val);
             else if (key == "vm_offset_y") vmOffsetY = std::stof(val);
             else if (key == "vm_offset_z") vmOffsetZ = std::stof(val);
@@ -104,8 +105,9 @@ bool Settings::Save(const std::string &path) const {
     out << "key_interact=" << interactKey << "\n";
     out << "viewmodel_m4=" << viewmodelM4 << "\n";
     out << "viewmodel_pistol=" << viewmodelPistol << "\n";
-    out << "viewmodel_katana=" << viewmodelKatana << "\n";
-    out << "viewmodel_rpg=" << viewmodelRpg << "\n";
+    out << "viewmodel_knife=" << viewmodelKnife << "\n";
+    out << "viewmodel_sniper=" << viewmodelSniper << "\n";
+    out << "viewmodel_grenade=" << viewmodelGrenade << "\n";
     out << "vm_offset_x=" << vmOffsetX << "\n";
     out << "vm_offset_y=" << vmOffsetY << "\n";
     out << "vm_offset_z=" << vmOffsetZ << "\n";

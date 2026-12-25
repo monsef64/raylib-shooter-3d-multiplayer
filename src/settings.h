@@ -30,8 +30,9 @@ struct Settings {
     // applied in camera space on top of the built-in gun placement.
     std::string viewmodelM4;
     std::string viewmodelPistol;
-    std::string viewmodelKatana;
-    std::string viewmodelRpg;
+    std::string viewmodelKnife;
+    std::string viewmodelSniper;
+    std::string viewmodelGrenade;
     float vmOffsetX = 0.0f; // metres right
     float vmOffsetY = 0.0f; // metres up
     float vmOffsetZ = 0.0f; // metres forward

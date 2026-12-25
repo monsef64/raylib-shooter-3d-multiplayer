@@ -1,17 +1,24 @@
-# FBX first-person viewmodels (optional)
+# FBX weapon models (optional)
 
-Drop FPS arms/weapon FBX files here and the game uses them in place of the
-built-in box viewmodel for that weapon:
+Drop FPS arms/weapon FBX files in `assets/models/` (this folder works too)
+and the game uses them in place of the built-in box viewmodels:
 
 - `m4.fbx`      — M4 viewmodel (arms + rifle)
 - `pistol.fbx`  — pistol viewmodel
-- `katana.fbx`  — katana viewmodel
-- `rpg.fbx`     — RPG viewmodel
+- `knife.fbx`   — knife viewmodel (a `katana.fbx` in this folder also works)
+- `sniper.fbx`  — sniper viewmodel (a legacy `rpg.fbx` also works)
+- `throwable_grenade.fbx` or `grenade.fbx` — grenade throw viewmodel
 
 Each file is one rigged scene (mesh(es) + skeleton + animation stacks).
-Animation stacks are matched by name: `idle`, `shoot`/`fire`, `reload`,
-`equip`/`draw`, and `swing`/`slash` (katana). Textures next to the FBX file
-(or embedded in it) are picked up automatically.
+Animation stacks are matched by name (case-insensitive substrings):
+`idle`, `shoot`/`fire`, `ads`/`aim` (+ ADS fire), `reload`, `draw`/`equip`,
+`holster`, `melee`/`swing`/`slash`, `throw`/`grenade`, `walk`, `run`, `jump`.
+Actual stack names may differ from that list — anything containing those
+words works. Textures next to the FBX file (or embedded in it) are picked
+up automatically.
+
+The same models are shown in the hands of remote players and bots
+(third-person) whenever they hold that weapon.
 
 Any path works too: press `` ` `` in game and run e.g.
 `loadviewmodel m4 C:\packs\fps\rifle.fbx` — the path is saved to `save.cfg`

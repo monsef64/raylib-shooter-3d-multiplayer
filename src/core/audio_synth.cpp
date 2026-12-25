@@ -307,21 +307,45 @@ PcmSfx GenerateKatanaSwing() {
     return sfx;
 }
 
-PcmSfx GenerateRocketLaunch() {
-    PcmSfx sfx = MakeSilent(0.5f);
-    Rng rng(0x2468u);
+PcmSfx GenerateSniperShot() {
+    PcmSfx sfx = MakeSilent(0.85f);
+    Rng rng(0x5177u);
     float lp = 0.0f;
     float phase = 0.0f;
     for (size_t i = 0; i < sfx.samples.size(); i++) {
         float t = static_cast<float>(i) / kSr;
         float w = rng.White();
-        lp += 0.28f * (w - lp);
-        phase += 65.0f * 2.0f * 3.14159265f / kSr;
-        float thump = std::sin(phase) * std::exp(-t * 16.0f) * 0.7f;
-        sfx.samples[i] = lp * 1.4f * std::exp(-t * 5.0f) + thump;
+        float crack = w * std::exp(-t * 90.0f) * 1.8f;
+        lp += 0.10f * (w - lp);
+        float boom = lp * 1.6f * std::exp(-t * 7.0f);
+        phase += 52.0f * 2.0f * 3.14159265f / kSr;
+        float thump = std::sin(phase) * std::exp(-t * 14.0f) * 0.8f;
+        // quiet echo tail so the shot still carries across the map
+        float echo = 0.0f;
+        size_t back = static_cast<size_t>(0.16f * kSr);
+        if (i > back) echo = sfx.samples[i - back] * 0.22f;
+        sfx.samples[i] = crack + boom + thump + echo;
     }
-    Normalize(sfx, 0.9f);
-    FadeOut(sfx, 0.08f);
+    Normalize(sfx, 0.95f);
+    FadeOut(sfx, 0.10f);
+    return sfx;
+}
+
+PcmSfx GenerateGrenadeThrow() {
+    PcmSfx sfx = MakeSilent(0.30f);
+    Rng rng(0x8642u);
+    float lp = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float ph = t / 0.30f;
+        float w = rng.White();
+        float alpha = 0.05f + 0.45f * ph;
+        lp += alpha * (w - lp);
+        float env = std::sin(3.14159265f * std::min(1.0f, ph));
+        sfx.samples[i] = lp * 1.5f * env;
+    }
+    Normalize(sfx, 0.75f);
+    FadeOut(sfx, 0.04f);
     return sfx;
 }
 
