@@ -16,6 +16,9 @@ inline constexpr float kSprintMul = 1.38f;
 inline constexpr float kCrouchMul = 0.55f;
 inline constexpr float kGravity = 22.0f;
 inline constexpr float kJumpVelocity = 8.2f;
+inline constexpr float kDodgeDuration = 0.38f;  // s of dodge-roll burst
+inline constexpr float kDodgeSpeed = 11.5f;     // m/s at burst start (decays to 55%)
+inline constexpr float kDodgeCooldown = 1.05f;  // s of cooldown after a dodge
 inline constexpr float kStepHeight = 0.55f;      // auto-step up to this (stairs)
 inline constexpr float kAirAccel = 10.0f;        // Half-Life sv_accelerate-style air accel
 inline constexpr float kWaterLevel = -0.35f;     // swim surface (ocean maps: seaFloorY < this)
@@ -30,6 +33,9 @@ struct PlayerBody {
     bool swimming = false; // set by StepBody while treading/swimming in ocean maps
     bool noclip = false; // console cheat: fly through the world, no collision
     float walkPhase = 0.0f;   // for leg swing animation (render layer)
+    float dodgeT = 0.0f;      // seconds of dodge-roll remaining (0 = none)
+    float dodgeCool = 0.0f;   // seconds until the next dodge may trigger
+    Vec3 dodgeDir{0, 0, 0};   // world-space dodge direction (horizontal)
 
     float Height() const { return crouch ? kCrouchHeight : kPlayerHeight; }
     Vec3 Eye() const { return {pos.x, pos.y + (crouch ? kCrouchEyeHeight : kEyeHeight), pos.z}; }
@@ -45,6 +51,7 @@ struct MoveInput {
     Vec3 wishDir;   // world-space desired horizontal move direction (xz), may be zero
     bool jump = false;
     bool crouch = false;
+    bool dodge = false; // dodge-roll triggered this step (C while sprinting)
     float speedMul = 1.0f; // sprint 1.38, crouch handled internally via kCrouchMul
 };
 

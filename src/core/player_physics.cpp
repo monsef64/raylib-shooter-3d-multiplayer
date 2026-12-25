@@ -108,6 +108,8 @@ float GroundTopAt(const GameMap &map, float x, float z, float half, float refY) 
 void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap &map) {
     if (dt <= 0.0f) return;
     dt = std::min(dt, 0.05f);
+    if (body.dodgeCool > 0.0f) body.dodgeCool -= dt;
+    if (body.dodgeT > 0.0f) body.dodgeT -= dt;
 
     // Cheat noclip: fly freely in the wish direction (jump = up, crouch =
     // down), ignoring all collision. Bounds are kept generous so you can
@@ -226,7 +228,22 @@ void StepBody(PlayerBody &body, const MoveInput &input, float dt, const GameMap 
     float speed = kWalkSpeed * input.speedMul * (body.crouch ? kCrouchMul : 1.0f);
 
     const bool wantJump = input.jump && body.grounded;
-    if (body.grounded && !wantJump) {
+
+    // Dodge-roll: while sprinting (speedMul > 1 = running, not walking),
+    // grounded and upright, a dodge request bursts horizontal velocity
+    // along the wish direction for kDodgeDuration, then cools down.
+    if (input.dodge && body.dodgeCool <= 0.0f && body.dodgeT <= 0.0f && body.grounded &&
+        !body.crouch && input.speedMul > 1.05f && wishLen > 0.05f) {
+        body.dodgeDir = wish / wishLen;
+        body.dodgeT = kDodgeDuration;
+        body.dodgeCool = kDodgeDuration + kDodgeCooldown;
+    }
+    if (body.dodgeT > 0.0f) {
+        const float dk = body.dodgeT / kDodgeDuration;
+        const float dsp = kDodgeSpeed * (0.55f + 0.45f * dk);
+        body.vel.x = body.dodgeDir.x * dsp;
+        body.vel.z = body.dodgeDir.z * dsp;
+    } else if (body.grounded && !wantJump) {
         Vec3 targetVel = wish * speed;
         const float accel = wishLen > 0.01f ? 14.0f : 10.0f; // friction with no input
         float blend = 1.0f - std::exp(-accel * dt);

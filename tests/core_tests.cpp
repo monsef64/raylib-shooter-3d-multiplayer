@@ -136,6 +136,49 @@ static void TestMap() {
 static void TestPhysics() {
     GameMap map = BuildCityMap();
 
+    // Dodge-roll: sprinting + dodge bursts horizontal speed; walking,
+    // crouching and cooldown re-presses do nothing.
+    {
+        PlayerBody b;
+        b.pos = {20, 0, -24};
+        b.grounded = true;
+        MoveInput in;
+        in.wishDir = {0, 0, -1};
+        in.speedMul = kSprintMul;
+        in.dodge = true;
+        StepBody(b, in, 1.0f / 60.0f, map);
+        CHECK(b.dodgeT > 0.0f);
+        float hs = std::sqrt(b.vel.x * b.vel.x + b.vel.z * b.vel.z);
+        CHECK(hs > 9.0f);
+        CHECK_NEAR(b.dodgeDir.z, -1.0f, 1e-4f);
+        in.dodge = false;
+        StepSeconds(b, in, 0.5f, map); // burst (0.38 s) over, cooldown still running
+        CHECK(b.dodgeT <= 0.0f);
+        in.dodge = true;
+        StepBody(b, in, 1.0f / 60.0f, map);
+        CHECK(b.dodgeT <= 0.0f); // still cooling down
+        // Walking cannot dodge.
+        PlayerBody w;
+        w.pos = {20, 0, -24};
+        w.grounded = true;
+        MoveInput wi;
+        wi.wishDir = {0, 0, -1};
+        wi.dodge = true;
+        StepBody(w, wi, 1.0f / 60.0f, map);
+        CHECK(w.dodgeT == 0.0f);
+        // Crouching cannot dodge.
+        PlayerBody cr;
+        cr.pos = {20, 0, -24};
+        cr.grounded = true;
+        MoveInput ci;
+        ci.wishDir = {0, 0, -1};
+        ci.speedMul = kSprintMul;
+        ci.crouch = true;
+        ci.dodge = true;
+        StepBody(cr, ci, 1.0f / 60.0f, map);
+        CHECK(cr.dodgeT == 0.0f);
+    }
+
     // Gravity: dropped player lands and grounds.
     {
         PlayerBody b;
@@ -251,6 +294,10 @@ static void TestProtocol() {
     {
         DamageMsg m;
         CHECK(ParseDamage(MakeDamage(2, 5, 55, 45, 9), m));
+        CHECK(m.flags == 0); // legacy default: no headshot flag
+        DamageMsg mf;
+        CHECK(ParseDamage(MakeDamage(2, 5, 55, 45, 9, 1), mf));
+        CHECK((mf.flags & 1) != 0); // headshot flag survives the wire
         CHECK(m.victimId == 2 && m.attackerId == 5 && m.damage == 55 && m.victimHealth == 45);
         DeathMsg d;
         CHECK(ParseDeath(MakeDeath(2, 5, 3, 7), d));
@@ -407,6 +454,12 @@ static void TestAudio() {
 
     PcmSfx hit = GenerateHitTick();
     CHECK(PeakAbs(hit) > 0.6f && hit.Duration() < 0.15f);
+    PcmSfx headshotSfx = GenerateHeadshot();
+    CHECK(PeakAbs(headshotSfx) > 0.5f && headshotSfx.Duration() > 0.08f &&
+          headshotSfx.Duration() < 0.25f);
+    PcmSfx dodgeSfx = GenerateDodgeWhoosh();
+    CHECK(PeakAbs(dodgeSfx) > 0.4f && dodgeSfx.Duration() > 0.2f && dodgeSfx.Duration() < 0.45f);
+    CHECK(RmsLevel(dodgeSfx) > 0.02);
     PcmSfx kill = GenerateKillConfirm();
     CHECK(PeakAbs(kill) > 0.6f);
     PcmSfx reload = GenerateReload();
