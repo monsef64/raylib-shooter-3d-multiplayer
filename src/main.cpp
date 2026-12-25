@@ -461,6 +461,8 @@ struct BotBrain {
     uint32_t seq = 0;
     Vec3 lastTargetPos;       // last seen enemy position (hunt memory)
     float memoryTimer = 0.0f; // seconds the bot remembers lastTargetPos
+    bool awake = false;       // near a real player (else fully asleep: no AI/physics)
+    float distToPlayerSq = 1e18f; // nearest real-player distance (activation pass)
 };
 
 struct TracerFx {
@@ -727,6 +729,8 @@ void main()
     std::map<uint32_t, PlayerEnt> ents;
     std::map<uint64_t, uint32_t> peerToId;
     std::vector<BotBrain> bots;
+    std::vector<uint32_t> activeBotIds;    // awake bots (refreshed by SimulateBots)
+    std::vector<BotBrain *> activeBrains; // same bots, brain pointers
     uint32_t nextBotSlot = 0; // monotonic bot-slot allocator (console addbot)
     PlayerBody localBody;
     // ---- Client prediction (remote clients only) ----------------------------
@@ -1125,7 +1129,8 @@ void main()
     auto BotsHearLocalFootstep = [&](float hSpeed) {
         if (!isHost || noTargetCheat || localBody.crouch) return;
         float hearRange = hSpeed > 6.5f ? 12.0f : 8.0f;
-        for (BotBrain &brain : bots) {
+        for (BotBrain *brainPtr : activeBrains) {
+            BotBrain &brain = *brainPtr;
             PlayerEnt *b = EntOf(brain.id);
             if (!b || !b->alive) continue;
             if (Length(b->body.pos - localBody.pos) < hearRange) {
@@ -1162,6 +1167,24 @@ void main()
         uint32_t victimId = 0;
         bool hitPlayer = false;
     };
+    // Iterate only "relevant" ents: real players + awake bots. Sleeping far
+    // bots are beyond every weapon/render/broadcast range (sleep radius
+    // 450 m), so scanning them is pure waste at 100k counts. On clients
+    // (which never simulate bots) fall back to all streamed ents.
+    auto ForEachActiveEnt = [&](auto &&fn) {
+        if (bots.empty()) {
+            for (auto &kv : ents)
+                if (!fn(kv.second)) return;
+            return;
+        }
+        for (auto &kv : ents)
+            if (!kv.second.isBot && !fn(kv.second)) return;
+        for (uint32_t bid : activeBotIds) {
+            PlayerEnt *e = EntOf(bid);
+            if (e && !fn(*e)) return;
+        }
+    };
+
     std::function<ShotResult(uint32_t, const Vec3 &, const Vec3 &, uint32_t, WeaponId)> hostValidateShot;
     std::function<void(PlayerEnt *, uint32_t, uint32_t, uint32_t)> applyDamageHost;
     std::function<void(uint32_t, const Vec3 &)> hostRespawnEnt;
@@ -1270,9 +1293,8 @@ void main()
         bool headshot = false;
         Vec3 hitPoint = origin + dir * bestT;
 
-        for (auto &kv : ents) {
-            PlayerEnt &e = kv.second;
-            if (e.id == shooterId || !e.alive) continue;
+        ForEachActiveEnt([&](PlayerEnt &e) {
+            if (e.id == shooterId || !e.alive) return true;
             Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
             Aabb box = PlayerAabb(feet, e.body.crouch ? kCrouchHeight : kPlayerHeight);
             box.min = box.min - Vec3{0.06f, 0.0f, 0.06f};
@@ -1284,8 +1306,8 @@ void main()
                 hitPoint = origin + dir * t;
                 headshot = hitPoint.y > feet.y + 1.45f;
             }
-        }
-
+            return true;
+        });
         Vec3 endPoint = victim ? hitPoint
                                : (worldHit.hit ? worldHit.point : origin + dir * 60.0f);
         result.endPoint = endPoint;
@@ -1341,13 +1363,12 @@ void main()
         }
         if (localD < 13.0f) shakeAmp = std::max(shakeAmp, (1.0f - localD / 13.0f) * 0.5f);
         if (!offline) transport->Broadcast(MakeExplosion(at));
-        for (auto &kv : ents) {
-            PlayerEnt &victim = kv.second;
-            if (!victim.alive) continue;
+        ForEachActiveEnt([&](PlayerEnt &victim) {
+            if (!victim.alive) return true;
             Vec3 feet = victim.id == localId ? localBody.pos : victim.body.pos;
             Vec3 chest = feet + Vec3{0, 1.1f, 0};
             float d = Length(chest - at);
-            if (d >= kRocketSplashRadius) continue;
+            if (d >= kRocketSplashRadius) return true;
             float fall = 1.0f - d / kRocketSplashRadius;
             float dmgF = kRocketMaxDamage * fall;
             Vec3 toV = chest - at;
@@ -1361,7 +1382,8 @@ void main()
             if (victim.id == localId) localBody.vel += kb;
             uint32_t dmg = static_cast<uint32_t>(std::max(1.0f, dmgF));
             applyDamageHost(&victim, ownerId, dmg, 0);
-        }
+            return true;
+        });
     };
 
     auto StepHostRockets = [&](float dt) {
@@ -1379,17 +1401,17 @@ void main()
                 if (wh.hit) { boom = true; boomAt = wh.point; }
             }
             if (!boom) {
-                for (auto &kv : ents) {
-                    PlayerEnt &e = kv.second;
-                    if (!e.alive) continue;
-                    if (e.id == r.ownerId && r.age < 0.25f) continue; // launch grace
+                ForEachActiveEnt([&](PlayerEnt &e) {
+                    if (!e.alive) return true;
+                    if (e.id == r.ownerId && r.age < 0.25f) return true; // launch grace
                     Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
                     Vec3 chest = feet + Vec3{0, 1.05f, 0};
                     float len2 = LengthSq(step);
                     float tt = len2 > 1e-8f ? ClampF(Dot(chest - prev, step) / len2, 0.0f, 1.0f) : 0.0f;
                     Vec3 closest = prev + step * tt;
-                    if (Length(chest - closest) < 0.95f) { boom = true; boomAt = closest; break; }
-                }
+                    if (Length(chest - closest) < 0.95f) { boom = true; boomAt = closest; return false; }
+                    return true;
+                });
             }
             if (r.age > 4.0f) { boom = true; boomAt = r.pos; }
             r.pos = boomAt;
@@ -1430,9 +1452,8 @@ void main()
     // gets 3 rockets; it respawns 20 s later.
     auto HostPickupCheck = [&]() {
         if (rpgAvailable) {
-            for (auto &kv : ents) {
-                PlayerEnt &e = kv.second;
-                if (!e.alive) continue;
+            ForEachActiveEnt([&](PlayerEnt &e) {
+                if (!e.alive) return true;
                 Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
                 float dx = feet.x - kRpgPickupPos.x;
                 float dz = feet.z - kRpgPickupPos.z;
@@ -1455,9 +1476,10 @@ void main()
                         AddToast("RPG acquired! Point and click.", 1);
                         if (IsAudioDeviceReady()) sfx.Play(sfx.pickup, settings.volume, 1.0f);
                     }
-                    break;
+                    return false; // picked up: stop scanning
                 }
-            }
+                return true;
+            });
         } else if (rpgRespawnAt > 0.0 && now >= rpgRespawnAt) {
             rpgAvailable = true;
             rpgRespawnAt = -1.0;
@@ -2275,17 +2297,77 @@ void main()
             return (static_cast<long long>(cx + 2048) << 32) |
                    static_cast<long long>(static_cast<uint32_t>(cz + 2048));
         };
-        std::unordered_map<long long, std::vector<PlayerEnt *>> cells;
-        cells.reserve(ents.size() * 2);
+        // --- Activation pass -----------------------------------------------
+        // Real players go on a coarse 512 m grid. A bot whose nearest real
+        // player is beyond kBotSleepRadius sleeps completely: no brain, no
+        // physics, and it is not even inserted into the spatial hash below.
+        // Any player within 512 m lies in the 3x3 cell neighbourhood (cells
+        // are 512 m, sleep radius 450 m), so the test is exact. On the City
+        // map with one player this skips >95% of 100k bots every tick.
+        constexpr float kBotSleepRadius = 450.0f;
+        constexpr float kPlayerCell = 512.0f;
+        auto playerCellOf = [&](float px, float pz, int &cx, int &cz) {
+            cx = static_cast<int>(std::floor(px / kPlayerCell));
+            cz = static_cast<int>(std::floor(pz / kPlayerCell));
+        };
+        auto playerKeyOf = [&](int cx, int cz) -> long long {
+            return (static_cast<long long>(cx + 8192) << 32) |
+                   static_cast<long long>(static_cast<uint32_t>(cz + 8192));
+        };
+        std::unordered_map<long long, std::vector<Vec3>> playerCells;
+        playerCells.reserve(64);
         for (auto &kv : ents) {
             PlayerEnt &e = kv.second;
-            if (!e.alive) continue;
+            if (!e.isBot && e.alive) {
+                Vec3 pp = e.id == localId ? localBody.pos : e.body.pos;
+                int pcx, pcz;
+                playerCellOf(pp.x, pp.z, pcx, pcz);
+                playerCells[playerKeyOf(pcx, pcz)].push_back(pp);
+            }
+        }
+        activeBotIds.clear();
+        activeBrains.clear();
+        for (BotBrain &brain : bots) {
+            brain.awake = false;
+            PlayerEnt *ent = EntOf(brain.id);
+            if (!ent || !ent->alive) continue;
+            int pcx, pcz;
+            playerCellOf(ent->body.pos.x, ent->body.pos.z, pcx, pcz);
+            float bestSq = 1e18f;
+            for (int ox = -1; ox <= 1; ox++)
+                for (int oz = -1; oz <= 1; oz++) {
+                    auto pit = playerCells.find(playerKeyOf(pcx + ox, pcz + oz));
+                    if (pit == playerCells.end()) continue;
+                    for (const Vec3 &pp : pit->second)
+                        bestSq = std::min(bestSq, LengthSq(ent->body.pos - pp));
+                }
+            brain.distToPlayerSq = bestSq;
+            if (bestSq > kBotSleepRadius * kBotSleepRadius) {
+                brain.simDt = 0.0f;   // wake up fresh (no giant dt jump)
+                brain.scanTimer = 0.0f;
+                continue;
+            }
+            brain.awake = true;
+            activeBotIds.push_back(brain.id);
+            activeBrains.push_back(&brain);
+        }
+        // Spatial hash: real players + awake bots only.
+        std::unordered_map<long long, std::vector<PlayerEnt *>> cells;
+        cells.reserve(activeBotIds.size() * 2 + 64);
+        for (auto &kv : ents) {
+            PlayerEnt &e = kv.second;
+            if (!e.alive || e.isBot) continue;
             Vec3 ep = e.id == localId ? localBody.pos : e.body.pos;
             cells[cellKey(ep.x, ep.z)].push_back(&e);
+        }
+        for (uint32_t bid : activeBotIds) {
+            PlayerEnt *e = EntOf(bid);
+            if (e && e->alive) cells[cellKey(e->body.pos.x, e->body.pos.z)].push_back(e);
         }
         static int simFrame = 0;
         simFrame++;
         for (BotBrain &brain : bots) {
+            if (!brain.awake) continue; // asleep: skipped entirely
             PlayerEnt *ent = EntOf(brain.id);
             if (!ent || !ent->alive) continue;
             brain.thinkTimer -= dt;
@@ -2295,13 +2377,11 @@ void main()
                 brain.strafeTimer = 0.7f + static_cast<float>(rng() % 100) / 80.0f;
                 brain.strafeDir = (rng() % 2) ? 1.0f : -1.0f;
             }
-            // Distance tiers from the host player: near bots tick every
-            // frame, mid every 3rd, far every 10th (batched dt). This is
-            // what lets the host hold six-figure bot counts: most bots are
-            // far away most of the time.
+            // Distance tiers from the nearest real player (activation
+            // pass): near bots tick every frame, mid-range every 3rd frame
+            // with batched dt. Beyond the sleep radius bots never get here.
             {
-                const float distSq = LengthSq(ent->body.pos - localBody.pos);
-                const int period = distSq > 900.0f * 900.0f ? 10 : (distSq > 300.0f * 300.0f ? 3 : 1);
+                const int period = brain.distToPlayerSq > 300.0f * 300.0f ? 3 : 1;
                 if (period > 1 && ((simFrame + static_cast<int>(brain.id % 7u)) % period) != 0) {
                     brain.scanTimer -= dt;
                     continue;
@@ -2816,13 +2896,14 @@ void main()
                         if (localEnt) localEnt->body = localBody;
                     }
                     // Push players out of the footprint; fast impacts ram.
-                    for (auto &kv : ents) {
-                        PlayerEnt &e = kv.second;
-                        if (!e.alive || e.id == v.driverId || e.body.noclip) continue;
+                    // (Awake ents only: a parked car far from everyone has
+                    // nobody nearby to push.)
+                    ForEachActiveEnt([&](PlayerEnt &e) {
+                        if (!e.alive || e.id == v.driverId || e.body.noclip) return true;
                         Vec3 d = e.body.pos - v.pos;
                         d.y = 0.0f;
-                        if (LengthSq(d) > 2.4f * 2.4f) continue;
-                        if (std::abs(e.body.pos.y - v.pos.y) > 1.6f) continue;
+                        if (LengthSq(d) > 2.4f * 2.4f) return true;
+                        if (std::abs(e.body.pos.y - v.pos.y) > 1.6f) return true;
                         Vec3 push = LengthSq(d) > 0.001f ? Normalize(d) : Vec3{1, 0, 0};
                         e.body.pos.x = v.pos.x + push.x * 2.4f;
                         e.body.pos.z = v.pos.z + push.z * 2.4f;
@@ -2849,7 +2930,8 @@ void main()
                                 BroadcastHealthSync(e);
                             }
                         }
-                    }
+                        return true;
+                    });
                 }
                 if (now - lastVehicleSyncAt > 0.12) {
                     lastVehicleSyncAt = now;
@@ -2881,9 +2963,10 @@ void main()
                     PlayerEnt *viewer = EntOf(pr.second);
                     if (!viewer) continue;
                     Vec3 vpos = viewer->body.pos;
-                    for (auto &kv : ents) {
-                        PlayerEnt &e = kv.second;
-                        if (e.id != viewer->id && LengthSq(e.body.pos - vpos) > kInterest2) continue;
+                    // Awake bots + real players only: sleeping bots are
+                    // beyond interest range of every viewer by definition.
+                    ForEachActiveEnt([&](PlayerEnt &e) {
+                        if (e.id != viewer->id && LengthSq(e.body.pos - vpos) > kInterest2) return true;
                         uint8_t flags = 0;
                         if (e.body.grounded) flags |= kStateGrounded;
                         if (e.body.crouch) flags |= kStateCrouch;
@@ -2894,7 +2977,8 @@ void main()
                         transport->SendToPeer(pr.first, MakePlayerState(e.id, e.body.pos, e.body.vel,
                                                                         e.body.yaw, e.body.pitch, flags,
                                                                         AckSeqFor(e.id)));
-                    }
+                        return true;
+                    });
                 }
                 for (auto &r : hostRockets) {
                     transport->Broadcast(MakeRocketState(r.ownerId, r.seq, r.pos, r.vel, r.alive));
@@ -3391,6 +3475,11 @@ void main()
             e.hitFlash = std::max(0.0f, e.hitFlash - dt);
             e.muzzle = std::max(0.0f, e.muzzle - dt);
             if (e.id == localId) continue;
+            if (e.isBot && LengthSq(e.body.pos - localBody.pos) > 600.0f * 600.0f) {
+                e.renderPos = e.body.pos; // far/asleep: snap (culled anyway)
+                e.renderYaw = e.body.yaw;
+                continue;
+            }
             float blend = 1.0f - std::exp(-13.0f * dt);
             Vec3 prev = e.renderPos;
             e.renderPos = LerpVec(e.renderPos, e.body.pos, blend);
@@ -3639,7 +3728,7 @@ void main()
                 if (inVehicle) continue; // seated inside the car
                 Vec3 feet = e.renderPos;
                 const float entCull = forShadow ? 190.0f : 240.0f;
-                if (Length(feet - camPos) > entCull) continue;
+                if (LengthSq(feet - camPos) > entCull * entCull) continue;
                 if (!isHost && !e.posKnown) continue; // not streamed to us yet (interest culling)
                 float yaw = e.renderYaw;
                 Vec3 fwd{std::sin(yaw), 0.0f, -std::cos(yaw)};
@@ -4028,9 +4117,9 @@ void main()
                 PlayerEnt &e = kv.second;
                 if (e.id == localId || !e.alive) continue;
                 if (!isHost && !e.posKnown) continue;
+                if (LengthSq(e.renderPos - camPos) > 55.0f * 55.0f) continue;
                 Vec3 headPos = e.renderPos + Vec3{0, e.body.crouch ? 1.75f : 2.15f, 0};
                 float dist = Length(e.renderPos - camPos);
-                if (dist > 55.0f) continue;
                 Vector2 sp;
                 if (!ProjectPoint(headPos, camPos, camRight, camUp, camFwd, fovRad, sw, sh, sp))
                     continue;
@@ -4297,6 +4386,7 @@ void main()
                     if (!e.alive) continue;
                     if (!isHost && !e.posKnown && e.id != localId) continue;
                     Vec3 p3 = e.id == localId ? localBody.pos : e.renderPos;
+                    if (e.isBot && LengthSq(p3 - localBody.pos) > 700.0f * 700.0f) continue; // far bot dot
                     Vector2 p = MapToMini(p3);
                     if (e.id == localId) {
                         float ya = e.body.yaw;
@@ -4411,12 +4501,22 @@ void main()
                          Color{170, 185, 205, 255});
                 DrawText("Ping", static_cast<int>(px + pw - 64), static_cast<int>(py + 52), 17,
                          Color{170, 185, 205, 255});
-                std::vector<PlayerEnt *> rows;
-                for (auto &kv : ents) rows.push_back(&kv.second);
-                std::sort(rows.begin(), rows.end(), [](const PlayerEnt *a, const PlayerEnt *b) {
-                    if (a->kills != b->kills) return a->kills > b->kills;
-                    return a->deaths < b->deaths;
-                });
+                // Cached sorted rows (refreshed 2x/s): collecting+sorting
+                // all ents every frame while TAB is held hitches badly at
+                // five-figure bot counts.
+                static std::vector<PlayerEnt *> scoreRows;
+                static double scoreRowsAt = -10.0;
+                if (scoreRowsAt < 0.0 || now - scoreRowsAt > 0.5) {
+                    scoreRows.clear();
+                    scoreRows.reserve(ents.size());
+                    for (auto &kv : ents) scoreRows.push_back(&kv.second);
+                    std::sort(scoreRows.begin(), scoreRows.end(), [](const PlayerEnt *a, const PlayerEnt *b) {
+                        if (a->kills != b->kills) return a->kills > b->kills;
+                        return a->deaths < b->deaths;
+                    });
+                    scoreRowsAt = now;
+                }
+                const std::vector<PlayerEnt *> &rows = scoreRows;
                 float ry = py + 78;
                 int shownCount = 0;
                 for (PlayerEnt *e : rows) {
