@@ -55,7 +55,11 @@ struct FbxPart {
     int skinDeformer = -1;   // index into FbxModel::skinDeformers, -1 = static
     std::vector<FbxVertex> vertices;
     std::vector<uint32_t> indices;
-    float diffuse[4] = {1, 1, 1, 1}; // material base/diffuse colour (linear-ish, as authored)
+    float diffuse[4] = {1, 1, 1, 1};
+    float specular[3] = {0, 0, 0}; // linear specular tint (FBX specular_color)
+    float shininess = 0.2f;        // 0..1 (FBX specular_exponent / 100)
+    float metallic = 0.0f;         // 0..1 (PBR metallic, when present)
+    float roughness = 0.9f;        // 0..1 (PBR roughness, when present) // material base/diffuse colour (linear-ish, as authored)
     std::string materialName;
     std::string texturePath;         // external diffuse texture file to load (may be empty)
     std::vector<uint8_t> textureData; // embedded diffuse texture bytes (if any)

@@ -130,12 +130,28 @@ std::vector<uint8_t> MakeDamage(uint32_t victimId, uint32_t attackerId, uint32_t
     return w.data;
 }
 std::vector<uint8_t> MakeDeath(uint32_t victimId, uint32_t killerId, uint32_t victimDeaths,
-                               uint32_t killerKills) {
+                               uint32_t killerKills, uint8_t weapon) {
     Writer w = Begin(Pkt::Death);
     w.U32(victimId);
     w.U32(killerId);
     w.U32(victimDeaths);
     w.U32(killerKills);
+    w.U8(weapon); // trailing byte: older peers just ignore it
+    return w.data;
+}
+
+std::vector<uint8_t> MakeArmorSync(uint32_t id, uint8_t armor) {
+    Writer w = Begin(Pkt::ArmorSync);
+    w.U32(id);
+    w.U8(armor);
+    return w.data;
+}
+
+std::vector<uint8_t> MakeArmorPickup(uint8_t action, uint32_t id, const rc::Vec3 &pos) {
+    Writer w = Begin(Pkt::ArmorPickup);
+    w.U8(action);
+    w.U32(id);
+    w.Vec3(pos);
     return w.data;
 }
 std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health,
@@ -327,6 +343,26 @@ bool ParseDeath(const std::vector<uint8_t> &data, DeathMsg &out) {
     out.killerId = r.U32();
     out.victimDeaths = r.U32();
     out.killerKills = r.U32();
+    if (!r.AtEnd()) out.weapon = r.U8();
+    return r.ok;
+}
+
+bool ParseArmorSync(const std::vector<uint8_t> &data, ArmorMsg &out) {
+    if (!HeaderOk(data, Pkt::ArmorSync)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.id = r.U32();
+    out.armor = r.U8();
+    return r.ok;
+}
+
+bool ParseArmorPickup(const std::vector<uint8_t> &data, ArmorPickupMsg &out) {
+    if (!HeaderOk(data, Pkt::ArmorPickup)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.action = r.U8();
+    out.id = r.U32();
+    out.pos = r.Vec();
     return r.ok;
 }
 bool ParseRespawn(const std::vector<uint8_t> &data, RespawnMsg &out) {

@@ -424,6 +424,22 @@ FbxModel LoadFbxModel(const std::string &path) {
                     part.diffuse[2] = clamp01(b);
                     part.diffuse[3] = clamp01(a);
 
+                    const ufbx_material_map &specMap = mat->fbx.specular_color;
+                    if (specMap.has_value) {
+                        part.specular[0] = clamp01(static_cast<float>(specMap.value_vec3.x));
+                        part.specular[1] = clamp01(static_cast<float>(specMap.value_vec3.y));
+                        part.specular[2] = clamp01(static_cast<float>(specMap.value_vec3.z));
+                    }
+                    const ufbx_material_map &expMap = mat->fbx.specular_exponent;
+                    if (expMap.has_value)
+                        part.shininess = clamp01(static_cast<float>(expMap.value_real) / 100.0f);
+                    const ufbx_material_map &metalMap = mat->pbr.metalness;
+                    if (metalMap.has_value)
+                        part.metallic = clamp01(static_cast<float>(metalMap.value_real));
+                    const ufbx_material_map &roughMap = mat->pbr.roughness;
+                    if (roughMap.has_value)
+                        part.roughness = clamp01(static_cast<float>(roughMap.value_real));
+
                     ufbx_texture *tex = nullptr;
                     if (fbxMap.texture_enabled && fbxMap.texture) tex = fbxMap.texture;
                     else if (pbrMap.texture_enabled && pbrMap.texture) tex = pbrMap.texture;
