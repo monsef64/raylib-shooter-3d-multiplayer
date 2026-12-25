@@ -172,16 +172,18 @@ FbxAnimKind ClassifyFbxAnim(const std::string &name) {
     const bool hasAds = Contains(n, "ads") || Contains(n, "aim") || Contains(n, "scope") ||
                         Contains(n, "sight");
     const bool fires = Contains(n, "shoot") || Contains(n, "shot") || Contains(n, "fire");
-    // Most specific first: "aim down sight fire" must not fall through to the
-    // plain "shoot" test below, and "melee attack" must not land in Equip.
+    // Most specific first. Note "knife" is deliberately NOT an early melee
+    // trigger: pack stacks are named like "Knife Idle"/"Knife Walk", and a
+    // bare "knife" substring test classified the idle as a swing (the real
+    // knife idle bug). Bare "knife" is only a last-resort swing hint.
     if (hasAds && fires) return FbxAnimKind::AdsShoot;
+    if (Contains(n, "reload")) return FbxAnimKind::Reload;
     if (Contains(n, "throw") || Contains(n, "toss") || Contains(n, "grenade"))
         return FbxAnimKind::Throw;
     if (Contains(n, "melee") || Contains(n, "swing") || Contains(n, "slash") ||
-        Contains(n, "chop") || Contains(n, "stab") || Contains(n, "knife"))
+        Contains(n, "chop") || Contains(n, "stab") || Contains(n, "strike"))
         return FbxAnimKind::Swing;
     if (fires) return FbxAnimKind::Shoot;
-    if (Contains(n, "reload")) return FbxAnimKind::Reload;
     if (hasAds) return FbxAnimKind::Ads;
     if (Contains(n, "holster") || Contains(n, "putaway") || Contains(n, "put away") ||
         Contains(n, "lower"))
@@ -193,14 +195,33 @@ FbxAnimKind ClassifyFbxAnim(const std::string &name) {
     if (Contains(n, "run") || Contains(n, "sprint")) return FbxAnimKind::Run;
     if (Contains(n, "walk")) return FbxAnimKind::Walk;
     if (Contains(n, "inspect")) return FbxAnimKind::Inspect;
-    if (Contains(n, "attack")) return FbxAnimKind::Swing; // generic attack = melee here
     if (Contains(n, "idle") || Contains(n, "default") || Contains(n, "neutral") ||
         Contains(n, "stand") || Contains(n, "none"))
         return FbxAnimKind::Idle;
+    if (Contains(n, "attack")) return FbxAnimKind::Swing; // generic attack, incl. "knife_attack"
+    if (Contains(n, "knife")) return FbxAnimKind::Swing;  // last resort only
     return FbxAnimKind::None;
 }
 
 int FbxFindAnimation(const FbxModel &model, FbxAnimKind kind) {
+    if (kind == FbxAnimKind::Idle) {
+        // Several stacks may classify as idle ("Knife_Idle", "Idle_ADS"...):
+        // prefer exact/ending "|idle"/"idle" names, then shorter names.
+        int best = -1, bestScore = -1;
+        for (size_t i = 0; i < model.animations.size(); i++) {
+            if (ClassifyFbxAnim(model.animations[i].name) != kind) continue;
+            std::string n = LowerAscii(model.animations[i].name);
+            int score = 1;
+            const bool endsIdle = n.size() >= 4 && n.compare(n.size() - 4, 4, "idle") == 0;
+            if (n == "idle" || endsIdle || n.find("|idle") != std::string::npos) score = 3;
+            else if (n.rfind("idle", 0) == 0) score = 2;
+            bool better = score > bestScore;
+            if (!better && score == bestScore && best >= 0)
+                better = n.size() < model.animations[static_cast<size_t>(best)].name.size();
+            if (better) { best = static_cast<int>(i); bestScore = score; }
+        }
+        return best;
+    }
     for (size_t i = 0; i < model.animations.size(); i++)
         if (ClassifyFbxAnim(model.animations[i].name) == kind) return static_cast<int>(i);
     return -1;

@@ -17,8 +17,8 @@ Actual stack names may differ from that list — anything containing those
 words works. Textures next to the FBX file (or embedded in it) are picked
 up automatically.
 
-The same models are shown in the hands of remote players and bots
-(third-person) whenever they hold that weapon.
+These FBX models are for the first-person view. Remote players/bots are
+generated articulated characters holding generated weapon meshes.
 
 Any path works too: press `` ` `` in game and run e.g.
 `loadviewmodel m4 C:\packs\fps\rifle.fbx` — the path is saved to `save.cfg`

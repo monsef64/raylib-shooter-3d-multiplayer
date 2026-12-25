@@ -579,6 +579,13 @@ static void TestFbxModels() {
     CHECK(ClassifyFbxAnim("Walk") == FbxAnimKind::Walk);
     CHECK(ClassifyFbxAnim("Run") == FbxAnimKind::Run);
     CHECK(ClassifyFbxAnim("Jump") == FbxAnimKind::Jump);
+    // Knife pack stacks are prefixed with the weapon name: "Knife Idle"
+    // must be Idle, not Swing (the v1.9 knife-idle bug).
+    CHECK(ClassifyFbxAnim("Knife Idle") == FbxAnimKind::Idle);
+    CHECK(ClassifyFbxAnim("knife_idle") == FbxAnimKind::Idle);
+    CHECK(ClassifyFbxAnim("Knife Walk") == FbxAnimKind::Walk);
+    CHECK(ClassifyFbxAnim("knife_attack") == FbxAnimKind::Swing);
+    CHECK(ClassifyFbxAnim("Knife") == FbxAnimKind::Swing);
     CHECK(ClassifyFbxAnim("Take 001") == FbxAnimKind::None);
     CHECK(ClassifyFbxAnim("Wiggle") == FbxAnimKind::None);
 

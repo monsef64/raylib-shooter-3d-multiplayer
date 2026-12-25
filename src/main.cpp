@@ -440,13 +440,9 @@ struct PlayerEnt {
     WeaponId weapon = WeaponId::M4;
     int grenades = kGrenadesOnSpawn; // authoritative grenade count (host)
     double grenadeGateUntil = 0.0; // host rate-limit for grenade throws
-    // Third-person FBX weapon clone (shares the loaded viewmodel model,
-    // owns its own GPU meshes; built lazily when the ent is near).
-    FbxClone weaponClone;
-    bool cloneReady = false;
-    WeaponId cloneWeapon = WeaponId::Count;
     bool god = false;              // console cheat: host ignores damage to this ent
     float leanVal = 0.0f;          // rendered lean (-1..1), smoothed (remote players)
+    float crouchAmt = 0.0f;        // smoothed crouch (0..1) for the generated character pose
     int8_t netLean = 0;            // last lean received from network/host sim
     // Footstep audio (per-ent stride accumulator, driven by rendered movement)
     Vec3 stepAnchor{};
@@ -698,7 +694,6 @@ void main()
     const char *vmWeaponNames[5] = {"m4", "pistol", "knife", "sniper", "grenade"};
     const char *vmWeaponLabels[5] = {"M4", "Pistol", "Knife", "Sniper", "Grenade"};
     FbxViewmodel viewmodels[5];
-    bool vmClonesDirty = false; // set on (un)load; clones rebuild next frame
     std::vector<std::pair<std::string, int>> vmStartupLog;
     auto VmSettingsPath = [&](int i) -> std::string {
         switch (i) {
@@ -1192,7 +1187,6 @@ void main()
             VmSetSettingsPath(idx, path);
             settings.Save();
         }
-        vmClonesDirty = true;
         AddConsoleLine("FBX viewmodel " + std::string(vmWeaponLabels[idx]) + " loaded: " + path +
                            " (" + VmInfoString(viewmodels[idx]) + ").",
                        1);
@@ -2278,12 +2272,6 @@ void main()
             PlayerEnt *shooter = EntOf(tr.shooterId);
             if (shooter) {
                 shooter->muzzle = 0.06f;
-                if (shooter->cloneReady && shooter->cloneWeapon == shooter->weapon) {
-                    const FbxViewmodel &svm = viewmodels[static_cast<size_t>(shooter->weapon)];
-                    if (svm.ready)
-                        shooter->weaponClone.player.TriggerShoot(
-                            svm.model, shooter->weapon == WeaponId::Knife);
-                }
                 float dist = Length(shooter->body.pos - localBody.pos);
                 if (IsAudioDeviceReady()) sfx.PlayShoot(dist, shooter->weapon, tr.seq + tr.shooterId);
             }
@@ -3064,8 +3052,7 @@ void main()
             if (arg == "all") {
                 for (int i = 0; i < static_cast<int>(WeaponId::Count); i++) {
                     UnloadFbxViewmodel(viewmodels[i]);
-                    vmClonesDirty = true;
-                    VmSetSettingsPath(i, "");
+                                VmSetSettingsPath(i, "");
                 }
                 settings.Save();
                 AddConsoleLine("All FBX viewmodels unloaded (built-in boxes restored).", 1);
@@ -4099,34 +4086,8 @@ void main()
             e.renderYaw = AngleDamp(e.renderYaw, e.body.yaw, 11.0f, dt);
             e.leanVal += (static_cast<float>(e.netLean) / 100.0f - e.leanVal) *
                          (1.0f - std::exp(-8.0f * dt));
-            // Third-person FBX weapon clone: rebuild when the held weapon or
-            // the loaded viewmodel changed; animate locomotion from velocity.
-            if (vmClonesDirty) {
-                e.weaponClone.Unload();
-                e.cloneReady = false;
-                e.cloneWeapon = WeaponId::Count;
-            }
-            if (e.cloneWeapon != e.weapon) {
-                e.weaponClone.Unload();
-                e.cloneReady = false;
-                e.cloneWeapon = e.weapon;
-            }
-            if (!e.cloneReady && e.alive && LengthSq(e.body.pos - localBody.pos) < 150.0f * 150.0f) {
-                const FbxViewmodel &svm = viewmodels[static_cast<size_t>(e.weapon)];
-                if (svm.ready && e.weaponClone.Build(svm.model)) e.cloneReady = true;
-            }
-            if (e.cloneReady && e.alive) {
-                const FbxViewmodel &svm = viewmodels[static_cast<size_t>(e.weapon)];
-                if (svm.ready) {
-                    FbxAnimPlayer &cp = e.weaponClone.player;
-                    float hSpd = std::sqrt(e.body.vel.x * e.body.vel.x + e.body.vel.z * e.body.vel.z);
-                    cp.wantsMoving = hSpd > 0.8f;
-                    cp.wantsSprint = hSpd > 8.2f;
-                    cp.wantsAirborne = !e.body.grounded && !e.body.swimming;
-                    cp.wantsAds = false;
-                    e.weaponClone.UpdatePose(svm.model, dt);
-                }
-            }
+            e.crouchAmt += ((e.body.crouch ? 1.0f : 0.0f) - e.crouchAmt) *
+                           (1.0f - std::exp(-10.0f * dt));
             // Other players'/bots' footsteps: deliberately quiet and short-range
             // so the soundscape stays undisturbed (own steps are much clearer).
             if (state == AppState::InGame && !paused && e.alive && (isHost || e.posKnown)) {
@@ -4150,7 +4111,6 @@ void main()
                 }
             }
         }
-        vmClonesDirty = false;
 
         for (Vehicle &v : vehicles) {
             v.renderPos = LerpVec(v.renderPos, v.pos, 1.0f - std::exp(-6.0f * dt));
@@ -4415,68 +4375,158 @@ void main()
                              Color{20, 22, 26, 110});
                 }
 
-                float swing = std::sin(e.walkPhase) * 0.22f;
-                Color pants{54, 58, 68, 255};
-                Vec3 legL = feet + Vec3{0, 0.38f, 0} + right * 0.16f + fwd * swing;
-                Vec3 legR = feet + Vec3{0, 0.38f, 0} - right * 0.16f - fwd * swing;
-                DrawBoxOriented(legL, yaw, 0.0f, {0.22f, 0.76f, 0.24f}, pants);
-                DrawBoxOriented(legR, yaw, 0.0f, {0.22f, 0.76f, 0.24f}, pants);
-                Vec3 leanOff = right * (e.leanVal * 0.18f);
-                Vec3 torsoC = feet + Vec3{0, 1.12f, 0} + leanOff;
-                float torsoH = e.body.crouch ? 0.62f : 0.78f;
-                DrawBoxOriented(torsoC, yaw, 0.0f, {0.64f, torsoH, 0.36f}, torsoCol);
-                Vec3 headC = feet + Vec3{0, e.body.crouch ? 1.28f : 1.62f, 0} + leanOff * 1.4f;
-                DrawBoxOriented(headC, yaw, 0.0f, {0.34f, 0.34f, 0.34f}, Color{232, 190, 150, 255});
-                if (realDetail) {
-                    // Tactical details: vest + backpack + helmet + boots.
-                    Color kit{48, 52, 48, 255};
-                    DrawBoxOriented(torsoC + fwd * 0.20f, yaw, 0.0f, {0.54f, torsoH * 0.74f, 0.07f}, kit);
-                    DrawBoxOriented(torsoC - fwd * 0.25f, yaw, 0.0f, {0.44f, torsoH * 0.62f, 0.16f}, kit);
-                    DrawBoxOriented(headC + Vec3{0, 0.15f, 0}, yaw, 0.0f, {0.4f, 0.18f, 0.4f},
-                                    Color{58, 64, 54, 255});
-                    DrawBoxOriented(feet + Vec3{0, 0.075f, 0} + right * 0.16f + fwd * swing, yaw, 0.0f,
-                                    {0.24f, 0.12f, 0.32f}, Color{40, 36, 32, 255});
-                    DrawBoxOriented(feet + Vec3{0, 0.075f, 0} - right * 0.16f - fwd * swing, yaw, 0.0f,
-                                    {0.24f, 0.12f, 0.32f}, Color{40, 36, 32, 255});
-                } else {
-                    DrawBoxOriented(headC + Vec3{0, 0.16f, 0}, yaw, 0.0f, {0.4f, 0.14f, 0.4f}, team);
-                }
-                // Gun: the FBX third-person clone when a viewmodel is loaded
-                // for this weapon, otherwise the box fallback below.
-                Vec3 gunC = feet + fwd * 0.42f + Vec3{0, e.body.crouch ? 1.18f : 1.38f, 0} + right * 0.18f;
-                bool drewClone = false;
-                if (e.cloneReady && e.cloneWeapon == e.weapon &&
-                    e.weapon < WeaponId::Count) {
-                    const FbxViewmodel &svm = viewmodels[static_cast<size_t>(e.weapon)];
-                    if (svm.ready) {
-                        float sc = e.weapon == WeaponId::Sniper ? 0.38f
-                                   : e.weapon == WeaponId::Pistol  ? 0.50f
-                                   : e.weapon == WeaponId::Knife   ? 0.50f
-                                   : e.weapon == WeaponId::Grenade ? 0.45f
-                                                                   : 0.42f;
-                        e.weaponClone.Draw(FbxThirdPersonPlacement(feet, yaw, e.body.pitch, sc));
-                        drewClone = true;
+                // Generated articulated character: cylinder limbs, sphere
+                // joints/head/hands, box torso/kit — posed from body state
+                // (walk cycle, crouch, lean, weapon grip).
+                {
+                    const float crouchA = e.crouchAmt;
+                    float hSpd = std::sqrt(e.body.vel.x * e.body.vel.x + e.body.vel.z * e.body.vel.z);
+                    float moveAmp = ClampF(hSpd / 4.5f, 0.0f, 1.0f);
+                    if (!e.body.grounded) moveAmp = std::min(moveAmp, 0.35f);
+                    if (e.body.swimming) moveAmp *= 0.45f;
+                    const float ph = e.walkPhase;
+                    const float bobOff = std::sin(ph * 2.0f) * 0.018f * moveAmp;
+                    const float hipY = 0.92f - crouchA * 0.37f;
+                    const float shoulderY = 1.42f - crouchA * 0.30f;
+                    const float headY = 1.60f - crouchA * 0.32f;
+                    auto W = [&](float x, float y, float z) {
+                        return feet + right * (x + e.leanVal * 0.18f * (y / 1.4f)) +
+                               Vec3{0, y + bobOff, 0} + fwd * z;
+                    };
+                    auto limb = [&](const Vec3 &a, const Vec3 &b, float r1, float r2, Color col) {
+                        DrawCylinderEx(ToRay(a), ToRay(b), r1, r2, 10, col);
+                    };
+                    const Color pants{54, 58, 68, 255};
+                    const Color pantsDk{42, 45, 54, 255};
+                    const Color skin{232, 190, 150, 255};
+                    const Color kit{48, 52, 48, 255};
+                    const Color boot{40, 36, 32, 255};
+
+                    // Legs: thigh + shin + boot with a walk-cycle knee bend.
+                    for (int side = 0; side < 2; side++) {
+                        const float sd = side == 0 ? 1.0f : -1.0f;
+                        const float p = ph + (side == 0 ? 0.0f : 3.14159f);
+                        float a1 = std::sin(p) * 0.55f * moveAmp + crouchA * 0.95f +
+                                   (e.body.grounded ? 0.0f : 0.30f);
+                        float bendWalk = moveAmp * 0.55f * std::max(0.0f, std::sin(p - 1.2f));
+                        float a2 = a1 - crouchA * 0.95f - bendWalk +
+                                   (e.body.grounded ? 0.0f : -0.40f);
+                        Vec3 hip = W(sd * 0.16f, hipY, 0.0f);
+                        Vec3 knee = hip + fwd * (std::sin(a1) * 0.44f) +
+                                    Vec3{0, -std::cos(a1) * 0.44f, 0};
+                        Vec3 ankle = knee + fwd * (std::sin(a2) * 0.44f) +
+                                     Vec3{0, -std::cos(a2) * 0.44f, 0};
+                        limb(hip, knee, 0.088f, 0.068f, pants);
+                        limb(knee, ankle, 0.062f, 0.047f, pantsDk);
+                        DrawSphereEx(ToRay(knee), 0.066f, 8, 10, pants);
+                        Vec3 bootC = ankle + fwd * 0.07f + Vec3{0, -0.04f, 0};
+                        DrawBoxOriented(bootC, yaw, a2 * 0.45f, {0.12f, 0.09f, 0.27f}, boot);
                     }
-                }
-                if (!drewClone) {
-                    if (e.weapon == WeaponId::Knife) {
-                        DrawBoxOriented(gunC, yaw, e.body.pitch - 0.4f, {0.045f, 0.09f, 0.9f},
-                                        Color{205, 212, 224, 255});
-                    } else if (e.weapon == WeaponId::Sniper) {
-                        DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.14f, 1.15f}, Color{30, 32, 38, 255});
-                    } else if (e.weapon == WeaponId::Grenade) {
-                        DrawBoxOriented(gunC + fwd * 0.1f, yaw, e.body.pitch, {0.09f, 0.13f, 0.16f},
-                                        Color{74, 84, 62, 255});
-                    } else if (e.weapon == WeaponId::Pistol) {
-                        DrawBoxOriented(gunC, yaw, e.body.pitch, {0.08f, 0.12f, 0.42f}, Color{48, 50, 56, 255});
+
+                    // Torso (+ vest/backpack in detail mode).
+                    const float torsoPitch = e.body.pitch * 0.22f + crouchA * 0.30f;
+                    Vec3 torsoC = W(0.0f, (hipY + shoulderY) * 0.5f + 0.04f, 0.0f);
+                    float torsoH = shoulderY - hipY + 0.34f;
+                    DrawBoxOriented(torsoC, yaw, torsoPitch, {0.58f, torsoH, 0.34f}, torsoCol);
+                    Vec3 fwdT = fwd * std::cos(torsoPitch) + Vec3{0, 1, 0} * std::sin(torsoPitch);
+                    if (realDetail) {
+                        DrawBoxOriented(torsoC + fwdT * 0.20f, yaw, torsoPitch,
+                                        {0.48f, torsoH * 0.72f, 0.08f}, kit);
+                        DrawBoxOriented(torsoC - fwdT * 0.24f, yaw, torsoPitch,
+                                        {0.42f, torsoH * 0.60f, 0.16f}, kit);
+                    }
+
+                    // Head: sphere + helmet (detail) or team cap.
+                    Vec3 headC = W(0.0f, headY, 0.03f) + fwd * (e.body.pitch * 0.04f) +
+                                 Vec3{0, e.body.pitch * 0.03f, 0};
+                    DrawSphereEx(ToRay(headC), 0.155f, 10, 12, skin);
+                    if (realDetail) {
+                        DrawBoxOriented(headC + Vec3{0, 0.10f, 0} + fwd * 0.01f, yaw,
+                                        e.body.pitch * 0.4f, {0.37f, 0.17f, 0.39f},
+                                        Color{58, 64, 54, 255});
                     } else {
-                        DrawBoxOriented(gunC, yaw, e.body.pitch, {0.09f, 0.13f, 0.78f}, Color{38, 40, 46, 255});
+                        DrawBoxOriented(headC + Vec3{0, 0.11f, 0}, yaw, e.body.pitch * 0.4f,
+                                        {0.34f, 0.10f, 0.36f}, team);
                     }
-                }
-                if (e.muzzle > 0.0f && e.weapon != WeaponId::Knife && e.weapon != WeaponId::Grenade) {
-                    Vec3 tip = gunC + fwd * 0.45f + Vec3{0, 0.05f, 0};
-                    DrawBoxOriented(tip, yaw, e.body.pitch, {0.07f, 0.3f, 0.12f}, Color{255, 190, 80, 255});
-                    DrawBoxOriented(tip, yaw, e.body.pitch, {0.3f, 0.07f, 0.12f}, Color{255, 225, 140, 255});
+
+                    // Arms posed on the weapon (grip/forend), knife guard,
+                    // grenade wound back, free arm counter-swings.
+                    Vec3 Bd = ForwardFromYawPitch(yaw, e.body.pitch);
+                    Vec3 gunG = W(0.18f, shoulderY - 0.05f, 0.40f);
+                    Vec3 shR = W(0.33f, shoulderY, 0.0f);
+                    Vec3 shL = W(-0.33f, shoulderY, 0.0f);
+                    const bool isKnife = e.weapon == WeaponId::Knife;
+                    const bool isGrenade = e.weapon == WeaponId::Grenade;
+                    Vec3 handR, handL;
+                    if (isKnife) handR = W(0.34f, shoulderY + 0.17f, 0.33f);
+                    else if (isGrenade) handR = W(0.36f, shoulderY + 0.24f, -0.30f);
+                    else handR = gunG - Bd * 0.03f;
+                    if (e.weapon == WeaponId::Pistol && !isKnife && !isGrenade) {
+                        handL = gunG + Bd * 0.07f - right * 0.04f;
+                    } else if (!isKnife && !isGrenade) {
+                        handL = gunG + Bd * (e.weapon == WeaponId::Sniper ? 0.46f : 0.36f);
+                    } else {
+                        handL = W(-0.38f, shoulderY - 0.55f, std::sin(ph) * 0.32f * moveAmp);
+                    }
+                    Vec3 elR = (shR + handR) * 0.5f + Vec3{0, -0.15f, 0} + right * 0.10f;
+                    Vec3 elL = (shL + handL) * 0.5f +
+                               Vec3{0, (isKnife || isGrenade) ? -0.10f : -0.13f, 0} - right * 0.08f;
+                    limb(shR, elR, 0.066f, 0.054f, torsoCol);
+                    limb(elR, handR, 0.050f, 0.042f, torsoCol);
+                    limb(shL, elL, 0.066f, 0.054f, torsoCol);
+                    limb(elL, handL, 0.050f, 0.042f, torsoCol);
+                    DrawSphereEx(ToRay(elR), 0.052f, 8, 10, torsoCol);
+                    DrawSphereEx(ToRay(elL), 0.052f, 8, 10, torsoCol);
+                    DrawSphereEx(ToRay(handR), 0.056f, 8, 10, skin);
+                    DrawSphereEx(ToRay(handL), 0.056f, 8, 10, skin);
+
+                    // Generated weapon mesh held in the hands.
+                    Vec3 U2 = Normalize(Cross(right, Bd));
+                    const Color gunCol{38, 40, 46, 255};
+                    const Color accent{96, 100, 110, 255};
+                    Vec3 tip = gunG + Bd * 0.75f;
+                    auto gunBox = [&](Vec3 c, Vec3 size, Color col, float extraPitch = 0.0f) {
+                        DrawBoxOriented(c, yaw, e.body.pitch + extraPitch, size, col);
+                    };
+                    if (isKnife) {
+                        limb(handR - Bd * 0.07f, handR + Bd * 0.09f, 0.023f, 0.023f,
+                             Color{96, 68, 44, 255});
+                        Vec3 bladeDir = Normalize(Bd * 0.82f + U2 * 0.5f);
+                        DrawBoxOriented(handR + bladeDir * 0.30f, yaw, e.body.pitch - 0.55f,
+                                        {0.02f, 0.06f, 0.46f}, Color{205, 212, 224, 255});
+                    } else if (isGrenade) {
+                        limb(handR + Vec3{0, -0.06f, 0}, handR + Vec3{0, 0.05f, 0},
+                             0.056f, 0.056f, Color{66, 76, 54, 255});
+                        limb(handR + Vec3{0, 0.05f, 0}, handR + Vec3{0, 0.10f, 0},
+                             0.022f, 0.022f, accent);
+                    } else if (e.weapon == WeaponId::Pistol) {
+                        gunBox(gunG + Bd * 0.07f, {0.055f, 0.075f, 0.24f}, gunCol);
+                        gunBox(gunG - Bd * 0.03f - U2 * 0.09f, {0.05f, 0.15f, 0.07f}, gunCol, 0.35f);
+                        tip = gunG + Bd * 0.22f;
+                    } else if (e.weapon == WeaponId::Sniper) {
+                        gunBox(gunG + Bd * 0.22f, {0.075f, 0.11f, 0.82f}, gunCol);
+                        limb(gunG + Bd * 0.55f, gunG + Bd * 1.05f, 0.021f, 0.018f, accent);
+                        limb(gunG + U2 * 0.105f - Bd * 0.06f, gunG + U2 * 0.105f + Bd * 0.30f,
+                             0.033f, 0.033f, Color{24, 26, 30, 255});
+                        gunBox(gunG - Bd * 0.32f, {0.06f, 0.10f, 0.26f}, gunCol);
+                        gunBox(gunG + Bd * 0.05f - U2 * 0.10f, {0.05f, 0.13f, 0.09f}, accent, 0.25f);
+                        tip = gunG + Bd * 1.05f;
+                    } else { // M4
+                        gunBox(gunG + Bd * 0.14f, {0.07f, 0.11f, 0.46f}, gunCol);
+                        gunBox(gunG + Bd * 0.42f, {0.064f, 0.09f, 0.30f}, gunCol);
+                        limb(gunG + Bd * 0.55f, gunG + Bd * 0.74f, 0.021f, 0.021f, accent);
+                        gunBox(gunG - Bd * 0.26f, {0.06f, 0.10f, 0.24f}, gunCol);
+                        gunBox(gunG + Bd * 0.02f - U2 * 0.12f, {0.05f, 0.17f, 0.08f}, accent, 0.30f);
+                        gunBox(gunG + Bd * 0.28f + U2 * 0.10f, {0.02f, 0.05f, 0.05f},
+                               Color{220, 70, 60, 255});
+                        tip = gunG + Bd * 0.74f;
+                    }
+                    if (e.muzzle > 0.0f && !isKnife && !isGrenade) {
+                        DrawBoxOriented(tip, yaw, e.body.pitch, {0.07f, 0.3f, 0.12f},
+                                        Color{255, 190, 80, 255});
+                        DrawBoxOriented(tip, yaw, e.body.pitch, {0.3f, 0.07f, 0.12f},
+                                        Color{255, 225, 140, 255});
+                    }
                 }
             }
         }

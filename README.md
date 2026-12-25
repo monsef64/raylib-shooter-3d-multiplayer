@@ -152,8 +152,9 @@ and `models/...` are searched too, as fallback):
 | `sniper.fbx` | sniper (legacy `rpg.fbx` also found) |
 | `grenade.fbx` or `throwable_grenade.fbx` | grenade throw |
 
-The same model also appears **in the hands of remote players and bots**
-(third-person), animated with the same stacks (shoot/swing/throw/movement).
+First-person only: remote players and bots are procedurally **generated
+characters** (articulated cylinder limbs, animated walk/crouch and a grip
+pose) holding generated weapon meshes.
 
 Each file should contain the arms + weapon meshes, their shared skeleton and
 the animation stacks. Diffuse textures are picked up automatically: embedded
@@ -214,8 +215,8 @@ every pack assumes a slightly different origin.
 
 ### Notes and limits
 
-- The pack is used for the local first-person viewmodel **and** as a
-  third-person weapon clone in other players'/bots' hands.
+- Third person uses generated articulated characters with generated
+  weapon meshes in their hands (the FBX pack itself is first-person).
 - Top-4 bone influences per vertex; one skin deformer per mesh (the first);
   blend shapes and vertex-cache (`.fbxcache`) deformation are not evaluated.
 - Bring your own pack: only import FBX files you have the rights to use.
