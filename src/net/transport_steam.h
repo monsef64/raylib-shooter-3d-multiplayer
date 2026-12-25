@@ -51,6 +51,7 @@ public:
     std::vector<DiscoveredServer> Discovery() override;
 
     void SetAdvertisedPlayers(uint32_t players, uint32_t maxPlayers) override;
+    void SetAdvertisedMap(const std::string &mapName) override;
     uint64_t CurrentLobbyId() const override {
         return lobbyId_.IsValid() ? lobbyId_.ConvertToUint64() : 0;
     }
@@ -104,6 +105,7 @@ private:
     CSteamID joiningLobby_;
     std::string pendingServerName_;
     uint32_t pendingMaxPlayers_ = 0;
+    std::string advertisedMap_ = "BLOCKYARD";
     uint32_t advertisedPlayers_ = 1;
     uint32_t advertisedMax_ = 0;
     uint64_t pendingJoinLobby_ = 0;

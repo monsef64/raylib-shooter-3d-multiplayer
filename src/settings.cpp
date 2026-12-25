@@ -30,6 +30,7 @@ bool Settings::Load(const std::string &path) {
             else if (key == "volume") volume = std::stof(val);
             else if (key == "player_name") playerName = val;
             else if (key == "bots") bots = std::stoi(val);
+            else if (key == "map") mapId = std::stoi(val);
             else if (key == "show_minimap") showMinimap = (val == "1" || val == "true");
             else if (key == "realistic_graphics") realisticGraphics = (val == "1" || val == "true");
         } catch (...) {
@@ -39,6 +40,7 @@ bool Settings::Load(const std::string &path) {
     mouseSens = std::max(0.1f, std::min(3.0f, mouseSens));
     volume = std::max(0.0f, std::min(1.0f, volume));
     bots = std::max(0, std::min(1024, bots));
+    mapId = std::max(0, std::min(1, mapId));
     return true;
 }
 
@@ -50,6 +52,7 @@ bool Settings::Save(const std::string &path) const {
     out << "volume=" << volume << "\n";
     out << "player_name=" << playerName << "\n";
     out << "bots=" << bots << "\n";
+    out << "map=" << mapId << "\n";
     out << "show_minimap=" << (showMinimap ? 1 : 0) << "\n";
     out << "realistic_graphics=" << (realisticGraphics ? 1 : 0) << "\n";
     return true;

@@ -479,6 +479,7 @@ struct CliOpts {
     std::string connect;
     std::string name;
     int bots = -1;
+    int map = -1; // 0 arena, 1 erangel
 };
 
 CliOpts ParseCli(int argc, char **argv) {
@@ -490,6 +491,10 @@ CliOpts ParseCli(int argc, char **argv) {
         else if (a == "--connect" && i + 1 < argc) o.connect = argv[++i];
         else if (a == "--name" && i + 1 < argc) o.name = argv[++i];
         else if (a == "--bots" && i + 1 < argc) o.bots = std::atoi(argv[++i]);
+        else if (a == "--map" && i + 1 < argc) {
+            std::string mv = argv[++i];
+            o.map = (mv == "erangel" || mv == "1") ? 1 : 0;
+        }
     }
     return o;
 }
@@ -502,6 +507,7 @@ int main(int argc, char **argv) {
     settings.Load();
     if (!cli.name.empty()) settings.playerName = cli.name;
     if (cli.bots >= 0) settings.bots = std::clamp(cli.bots, 0, 1024);
+    if (cli.map >= 0) settings.mapId = cli.map;
 
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_MSAA_4X_HINT);
@@ -662,7 +668,8 @@ void main()
             if (m && m->materialCount > 0) m->materials[0].shader = shadowShader;
     }
 
-    GameMap map = BuildBlockyardMap();
+    MapId currentMapId = static_cast<MapId>(settings.mapId);
+    GameMap map = BuildMap(currentMapId);
     std::mt19937 rng(static_cast<unsigned>(rand() ^ (static_cast<unsigned>(time(nullptr)))));
 
     // ---- Transport factory: Steamworks if alive, else LAN fallback ----------
@@ -809,6 +816,16 @@ void main()
         for (auto &kv : ents)
             if (!kv.second.isBot) n++;
         return n;
+    };
+
+    // (Re)build the world when the selected map changes, and tell discovery
+    // what map we host. Called from menus (live preview) and at game start.
+    auto EnsureMap = [&](MapId id) {
+        if (id != currentMapId) {
+            map = BuildMap(id);
+            currentMapId = id;
+        }
+        transport->SetAdvertisedMap(map.name);
     };
 
     auto ResetSession = [&]() {
@@ -1342,6 +1359,7 @@ void main()
     };
 
     auto StartOffline = [&](int botCount) {
+        EnsureMap(static_cast<MapId>(settings.mapId));
         ResetSession();
         transport->Disconnect(); // leave any network session behind
         isHost = true;
@@ -1364,6 +1382,7 @@ void main()
     };
 
     auto StartHostGame = [&](const std::string &serverName, int botCount, std::string &err) -> bool {
+        EnsureMap(static_cast<MapId>(settings.mapId));
         ResetSession();
         if (!transport->StartHost(serverName, kMaxPlayers, err)) return false;
         isHost = true;
@@ -1388,6 +1407,9 @@ void main()
     };
 
     auto StartClientGame = [&](const DiscoveredServer &server, std::string &err) -> bool {
+        // Start on the server's advertised map; the host's Welcome packet
+        // (below) corrects this if discovery didn't know it.
+        EnsureMap(MapIdFromName(server.mapName));
         ResetSession();
         if (!transport->StartClientTo(server, err)) return false;
         isHost = false;
@@ -1544,7 +1566,7 @@ void main()
                 e.lastSeen = now;
                 ents[id] = e;
                 peerToId[msg.peer] = id;
-                transport->SendToPeer(msg.peer, MakeWelcome(id));
+                transport->SendToPeer(msg.peer, MakeWelcome(id, static_cast<uint8_t>(currentMapId)));
                 transport->SendToPeer(msg.peer, MakeRespawn(id, e.body.pos, 100));
                 // Roster for the new client, then announce the newcomer to everyone.
                 for (auto &kv : ents) {
@@ -1651,6 +1673,7 @@ void main()
             Reader r(msg.data.data(), msg.data.size());
             r.U8();
             localId = r.U32();
+            if (!r.AtEnd()) EnsureMap(static_cast<MapId>(r.U8() & 1)); // host's map
             welcomeReceived = true;
             PlayerEnt self;
             self.id = localId;
@@ -2198,7 +2221,7 @@ void main()
                                added > 0 ? 1 : 2);
             }
         } else if (cmd == "map") {
-            AddConsoleLine(std::string("Map: ") + GameMap::kName + " (" +
+            AddConsoleLine(std::string("Map: ") + map.name + " (" +
                                std::to_string(static_cast<int>(map.halfSize * 2.0f)) + "x" +
                                std::to_string(static_cast<int>(map.halfSize * 2.0f)) + " m island).");
         } else if (cmd == "version") {
@@ -2715,7 +2738,9 @@ void main()
         Vec3 camPos;
         Vec3 camFwd;
         if (state == AppState::Menu || state == AppState::Connecting) {
-            camPos = {std::cos(orbitAngle) * 40.0f, 21.0f, std::sin(orbitAngle) * 40.0f};
+            float menuR = map.halfSize > 64.0f ? 170.0f : 40.0f;
+            float menuH = map.halfSize > 64.0f ? 85.0f : 21.0f;
+            camPos = {std::cos(orbitAngle) * menuR, menuH, std::sin(orbitAngle) * menuR};
             Vec3 target{0, 1.0f, 0};
             cam.position = ToRay(camPos);
             cam.target = ToRay(target);
@@ -2778,8 +2803,9 @@ void main()
         // separation z-fought/flickered at glancing angles.
         if (!largeMap) {
             for (float line = -H; line <= H; line += 8.0f) {
-                DrawCube({line, 0.04f, 0}, 0.12f, 0.03f, 2 * H, Color{120, 126, 134, 255});
-                DrawCube({0, 0.04f, line}, 2 * H, 0.03f, 0.12f, Color{120, 126, 134, 255});
+                // sunk stripes: top 0.075, bottom buried below floor top (0.01)
+                DrawCube({line, 0.03f, 0}, 0.12f, 0.09f, 2 * H, Color{120, 126, 134, 255});
+                DrawCube({0, 0.03f, line}, 2 * H, 0.09f, 0.12f, Color{120, 126, 134, 255});
             }
         }
         // Collidable cover blocks.
@@ -2810,7 +2836,7 @@ void main()
                 Color topCol{static_cast<uint8_t>(std::min(255, box.r + 26)),
                              static_cast<uint8_t>(std::min(255, box.g + 26)),
                              static_cast<uint8_t>(std::min(255, box.b + 26)), 255};
-                DrawCube({c.x, box.bounds.max.y + 0.02f, c.z}, s.x * 0.995f, 0.025f, s.z * 0.995f, topCol);
+                DrawCube({c.x, box.bounds.max.y + 0.03f, c.z}, s.x * 0.995f, 0.06f, s.z * 0.995f, topCol); // bottom coplanar-buried, top +0.06
                 Color wire{static_cast<uint8_t>(box.r * 0.55f), static_cast<uint8_t>(box.g * 0.55f),
                            static_cast<uint8_t>(box.b * 0.55f), 255};
                 DrawCubeWires(ToRay(c), s.x, s.y, s.z, wire);
@@ -2860,7 +2886,7 @@ void main()
                 if (!shadowsReady && !forShadow) {
                     RayHit ground = RaycastMap(map, feet + Vec3{0, 1.5f, 0}, {0, -1, 0}, 6.0f);
                     float shadowY = ground.hit ? ground.point.y : feet.y;
-                    DrawCube({feet.x, shadowY + 0.045f, feet.z}, 0.95f, 0.03f, 0.95f,
+                    DrawCube({feet.x, shadowY + 0.08f, feet.z}, 0.95f, 0.03f, 0.95f,
                              Color{20, 22, 26, 110});
                 }
 
@@ -3145,6 +3171,7 @@ void main()
             if (actions.settingsChanged) {
                 SetMasterVolume(settings.volume);
                 settings.Save();
+                EnsureMap(static_cast<MapId>(settings.mapId));
                 if (!settings.playerName.empty())
                     displayName = SanitiseName(settings.playerName, displayName);
             }

@@ -1,10 +1,11 @@
-// map.h -- the "BLOCKYARD" arena: cover blocks, perimeter walls, spawns,
-// and the raycast used by shooting / bot line-of-sight checks.
+// map.h -- playable maps (classic BLOCKYARD arena + ERANGEL island): cover
+// blocks, spawns, and the raycast used by shooting / bot line-of-sight checks.
 // Pure simulation data (no rendering types) so it can be unit-tested.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -32,18 +33,36 @@ struct MapBox {
     uint8_t r = 128, g = 128, b = 128; // base colour (render layer may jitter)
 };
 
+// Selectable maps. Arena is the original small map; Erangel is the large
+// island. Values are persisted in save.cfg and sent in the Welcome packet.
+enum class MapId : int { Arena = 0, Erangel = 1 };
+inline constexpr const char *MapNameOf(MapId id) {
+    return id == MapId::Erangel ? "ERANGEL" : "BLOCKYARD";
+}
+inline MapId MapIdFromName(const std::string &name) {
+    return name == "ERANGEL" ? MapId::Erangel : MapId::Arena;
+}
+
 struct GameMap {
-    static constexpr const char *kName = "ERANGEL";
-    float halfSize = 512.0f;                // playable island is [-halfSize, +halfSize]
+    std::string name = "BLOCKYARD";         // display/advertised name
+    float halfSize = 32.0f;                 // playable area is [-halfSize, +halfSize]
     std::vector<MapBox> boxes;              // collidable cover / walls
     std::vector<MapBox> decor;              // non-collidable scenery (roofs, roads, canopy...)
     std::unordered_map<long long, std::vector<int>> boxGrid; // cell -> box indices
     std::vector<Vec3> spawns;               // feet positions
 };
 
-// Build the default small arena: perimeter walls, crate stacks, chest-high
-// barriers, pillars, a raised central platform with stairs, corner towers.
-GameMap BuildBlockyardMap();
+// The classic small arena (the game's first map): perimeter walls, crate
+// stacks, chest-high barriers, pillars, central platform with stairs.
+GameMap BuildArenaMap();
+
+// The large Erangel-style island (1024x1024 m): towns, prison, container
+// yard, hills, forests, roads, fields and a beach ring.
+GameMap BuildErangelMap();
+
+inline GameMap BuildMap(MapId id) {
+    return id == MapId::Erangel ? BuildErangelMap() : BuildArenaMap();
+}
 
 struct RayHit {
     bool hit = false;

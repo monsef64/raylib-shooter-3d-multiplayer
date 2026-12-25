@@ -198,7 +198,7 @@ void LanTransport::Poll() {
 
     if (hosting_ && sock_ != kInvalidSocket && now - lastAnnounce_ >= 1.0) {
         lastAnnounce_ = now;
-        auto payload = MakeServerInfo(serverName_, GameMap::kName, advertisedPlayers_,
+        auto payload = MakeServerInfo(serverName_, advertisedMap_, advertisedPlayers_,
                                       advertisedMax_);
         sockaddr_in bcast{};
         std::memset(&bcast, 0, sizeof(bcast));

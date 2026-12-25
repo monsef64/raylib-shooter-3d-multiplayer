@@ -41,7 +41,10 @@ offline mode with bots so it is always immediately playable.
 - **Bot vision cones** — bots only target enemies inside their 130° field of
   view (plus a point-blank proximity sense) with line of sight, and hunt your
   last seen position briefly. Sneak up behind them safely.
-- **Large island map (“ERANGEL”)** — 1024×1024 m Erangel-style island: five towns
+- **Two selectable maps** — the classic **BLOCKYARD arena** (64×64 m, the default)
+  and the large **ERANGEL island** (1024×1024 m): pick in Host/Settings (or
+  `--map arena|erangel`); the host advertises its map and clients load the same
+  world automatically. Erangel features five towns
   (Pochinki-style main town, prison compound with watchtowers, container yard,
   military barracks, farm with barn/silo), stepped hills, forests, roads, fields
   and a beach ring — with the classic central platform kept in the middle.
@@ -190,7 +193,7 @@ fallback (and are covered by unit tests: peak/RMS/duration/WAV-header checks).
 src/main.cpp                  Game shell: loop, FPS controller, rendering, HUD, host logic
 src/ui/ui.cpp                 raygui screens (single RAYGUI_IMPLEMENTATION unit)
 src/core/math3d.h             Dependency-free vec3/AABB/ray math
-src/core/map.*                ERANGEL island data + spatial grid + raycast + spawn picking
+src/core/map.*                BLOCKYARD arena + ERANGEL island data, spatial grid, raycasts
 src/core/player_physics.*     AABB character controller (gravity/jump/crouch/step-up)
 src/core/protocol.*           Binary wire format shared by all transports
 src/core/audio_synth.*        Procedural SFX synthesis + WAV writer

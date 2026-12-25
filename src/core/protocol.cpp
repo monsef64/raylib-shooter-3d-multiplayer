@@ -81,9 +81,10 @@ std::vector<uint8_t> MakeHello(const std::string &playerName) {
     w.Str(playerName);
     return w.data;
 }
-std::vector<uint8_t> MakeWelcome(uint32_t yourId) {
+std::vector<uint8_t> MakeWelcome(uint32_t yourId, uint8_t mapId) {
     Writer w = Begin(Pkt::Welcome);
     w.U32(yourId);
+    w.U8(mapId); // host's map (MapId), so clients load the same world
     return w.data;
 }
 std::vector<uint8_t> MakePlayerState(uint32_t id, const rc::Vec3 &pos, const rc::Vec3 &vel,
