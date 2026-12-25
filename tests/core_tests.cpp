@@ -435,6 +435,7 @@ static void TestSettings() {
     s.showMinimap = false;
     s.realisticGraphics = true;
     s.lightShafts = false;
+    s.vsync = false;
     s.jumpKey = 44;    // ',' rebound
     s.interactKey = 75; // 'K'
     CHECK(s.Save(path));
@@ -452,6 +453,7 @@ static void TestSettings() {
     CHECK(loaded.realisticGraphics);
     CHECK(!Settings().realisticGraphics); // off by default
     CHECK(!loaded.lightShafts);
+    CHECK(!loaded.vsync && Settings().vsync); // off saved; on by default
     CHECK(Settings().lightShafts); // on by default
     CHECK(loaded.jumpKey == 44 && loaded.interactKey == 75);
     CHECK(Settings().jumpKey == 32); // SPACE by default

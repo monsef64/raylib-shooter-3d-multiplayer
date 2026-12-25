@@ -15,6 +15,7 @@ struct Settings {
     bool showMinimap = true;
     bool realisticGraphics = false;
     bool lightShafts = true;  // volumetric god-rays (graphics option)
+    bool vsync = true;        // FLAG_VSYNC_HINT at startup (restart to apply)
     // Remappable keys (raylib key codes; 0 = unbound). Defaults match the
     // historical fixed bindings.
     int jumpKey = 32;       // SPACE

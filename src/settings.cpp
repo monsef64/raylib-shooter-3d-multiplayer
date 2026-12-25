@@ -33,6 +33,7 @@ bool Settings::Load(const std::string &path) {
             else if (key == "map") mapId = std::stoi(val);
             else if (key == "bot_skill") botSkill = std::stoi(val);
             else if (key == "light_shafts") lightShafts = (std::stoi(val) != 0);
+            else if (key == "vsync") vsync = (std::stoi(val) != 0);
             else if (key == "key_jump") jumpKey = std::stoi(val);
             else if (key == "key_crouch") crouchKey = std::stoi(val);
             else if (key == "key_sprint") sprintKey = std::stoi(val);
@@ -73,6 +74,7 @@ bool Settings::Save(const std::string &path) const {
     out << "map=" << mapId << "\n";
     out << "bot_skill=" << botSkill << "\n";
     out << "light_shafts=" << (lightShafts ? 1 : 0) << "\n";
+    out << "vsync=" << (vsync ? 1 : 0) << "\n";
     out << "key_jump=" << jumpKey << "\n";
     out << "key_crouch=" << crouchKey << "\n";
     out << "key_sprint=" << sprintKey << "\n";

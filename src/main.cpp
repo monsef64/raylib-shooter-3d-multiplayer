@@ -522,6 +522,7 @@ int main(int argc, char **argv) {
 
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_MSAA_4X_HINT);
+    if (settings.vsync) SetConfigFlags(FLAG_VSYNC_HINT);
     InitWindow(1280, 720, "BLOCKYARD 3D - raylib Steamworks FPS");
     SetWindowMinSize(800, 500);
     SetExitKey(KEY_NULL); // we handle Esc ourselves
@@ -765,6 +766,10 @@ void main()
     double lastVehicleSyncAt = 0.0;
     float vehThrottle = 0.0f, vehSteer = 0.0f; // local driving inputs (this frame)
     bool touchMode = false; // true once touch input is seen (Android on-screen controls)
+    bool showFps = false;   // FPS overlay (`showfps` console command)
+    float orbitYaw = 0.0f, orbitPitch = 0.0f; // chase-cam orbit while driving
+    Vec3 chaseCamPos;       // smoothed third-person camera position
+    bool chaseInit = false; // chaseCamPos snapped for current drive
     struct TouchControls {
         int moveId = -1, lookId = -1;
         Vector2 moveOrigin{0, 0}, lookLast{0, 0}, moveVec{0, 0};
@@ -969,6 +974,9 @@ void main()
         lastAckProcessed = 0;
         predAccum = 0.0f;
         drivingVehicle = -1;
+        chaseInit = false;
+        orbitYaw = 0.0f;
+        orbitPitch = 0.0f;
         predHostAccum = 0.0f;
         leanVal = 0.0f;
         remoteInputs.clear();
@@ -2095,6 +2103,8 @@ void main()
                 inputHistory.clear();
                 lastAckProcessed = rs.ackSeq;
                 predAccum = 0.0f;
+                drivingVehicle = -1;
+                chaseInit = false;
                 ResetLocalWeapons();
                 deathAt = -100.0;
                 if (PlayerEnt *me = EntOf(localId)) {
@@ -2542,6 +2552,8 @@ void main()
             AddConsoleLine("  kill              suicide (host/offline)");
             AddConsoleLine("  addbot [n]        add n bots (host/offline)");
             AddConsoleLine("  spawnvehicle      spawn a car behind you (host/offline)");
+            AddConsoleLine("  showfps [on|off]  toggle the FPS overlay");
+            AddConsoleLine("  vsync [on|off]    vertical sync (restart to apply)");
           AddConsoleLine("  botskill <level>  novice|average|veteran|elite (host)");
             AddConsoleLine("  map / version / echo <text> / clear");
         } else if (cmd == "clear") {
@@ -2700,6 +2712,14 @@ void main()
                                        std::to_string(static_cast<int>(v.id)) + ").", 1);
                 }
             }
+        } else if (cmd == "showfps") {
+            showFps = parseOnOff(showFps);
+            AddConsoleLine(std::string("FPS overlay ") + (showFps ? "on." : "off."), 1);
+        } else if (cmd == "vsync") {
+            settings.vsync = parseOnOff(settings.vsync);
+            settings.Save();
+            AddConsoleLine(std::string("VSync ") + (settings.vsync ? "on" : "off") +
+                               " saved - restart the game to apply.", 1);
         } else if (cmd == "map") {
             AddConsoleLine(std::string("Map: ") + map.name + " (" +
                                std::to_string(static_cast<int>(map.halfSize * 2.0f)) + "x" +
@@ -2873,6 +2893,10 @@ void main()
                 // Vehicles: step each with its driver's input (host player
                 // keys, or the latest input packet for remote drivers).
                 for (Vehicle &v : vehicles) {
+                    if (v.driverId != 0) {
+                        PlayerEnt *drv = EntOf(v.driverId);
+                        if (!drv || !drv->alive) { v.driverId = 0; BroadcastVehicle(v); }
+                    }
                     VehicleInput vi;
                     if (v.driverId == localId) {
                         vi.throttle = vehThrottle;
@@ -3030,12 +3054,19 @@ void main()
 
         // ---- Local player simulation ----
         if (state == AppState::InGame) {
-            // Mouse look.
+            // Mouse look. While driving, the mouse orbits the chase camera
+            // around the car instead of turning the (seated) player.
             if (IsCursorHidden() && !consoleOpen) {
                 Vector2 md = GetMouseDelta();
-                localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens);
-                localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens,
-                                         -1.45f, 1.45f);
+                if (drivingVehicle >= 0) {
+                    orbitYaw = ClampF(orbitYaw + md.x * kLookSens * settings.mouseSens, -2.8f, 2.8f);
+                    orbitPitch = ClampF(orbitPitch + md.y * kLookSens * settings.mouseSens * 0.7f,
+                                        -0.15f, 0.85f);
+                } else {
+                    localBody.yaw = WrapAngle(localBody.yaw + md.x * kLookSens * settings.mouseSens);
+                    localBody.pitch = ClampF(localBody.pitch - md.y * kLookSens * settings.mouseSens,
+                                             -1.45f, 1.45f);
+                }
             }
 
             // Touch controls: left-thumb stick to move, right-thumb drag to
@@ -3107,10 +3138,17 @@ void main()
                                     const float dx = pos.x - touch.lookLast.x;
                                     const float dy = pos.y - touch.lookLast.y;
                                     if (!paused && localAlive && !consoleOpen) {
-                                        localBody.yaw = WrapAngle(localBody.yaw +
-                                            dx * 0.0046f * settings.mouseSens);
-                                        localBody.pitch = ClampF(localBody.pitch -
-                                            dy * 0.0046f * settings.mouseSens, -1.45f, 1.45f);
+                                        if (drivingVehicle >= 0) {
+                                            orbitYaw = ClampF(orbitYaw + dx * 0.0046f * settings.mouseSens,
+                                                              -2.8f, 2.8f);
+                                            orbitPitch = ClampF(orbitPitch + dy * 0.0046f * settings.mouseSens * 0.7f,
+                                                                -0.15f, 0.85f);
+                                        } else {
+                                            localBody.yaw = WrapAngle(localBody.yaw +
+                                                dx * 0.0046f * settings.mouseSens);
+                                            localBody.pitch = ClampF(localBody.pitch -
+                                                dy * 0.0046f * settings.mouseSens, -1.45f, 1.45f);
+                                        }
                                     }
                                     touch.lookLast = pos;
                                 }
@@ -3217,6 +3255,20 @@ void main()
                 }
                 leanVal += (leanTarget - leanVal) * (1.0f - std::exp(-10.0f * dt));
             }
+            // Death while driving: eject immediately. Without this the
+            // driver stays glued to the car through respawn (input is
+            // gated on being alive, so F does nothing) and only frees by
+            // exiting - which teleports them beside the car. Report the
+            // ejection to the host so driverless ghost-driving can't happen.
+            if (!localAlive && drivingVehicle >= 0) {
+                Vehicle &v = vehicles[static_cast<size_t>(drivingVehicle)];
+                if (v.driverId == localId) v.driverId = 0;
+                drivingVehicle = -1;
+                chaseInit = false;
+                if (isHost) BroadcastVehicle(v);
+                else transport->SendToHost(MakeVehicleAction(1, v.id));
+            }
+
             // Driving inputs: W/S throttle, A/D steer, Space brake, F enter/exit.
             vehThrottle = 0.0f;
             vehSteer = 0.0f;
@@ -3229,6 +3281,7 @@ void main()
                         v.driverId = 0;
                         ExitVehicleAt(localBody, v);
                         drivingVehicle = -1;
+                        chaseInit = false;
                         if (isHost) BroadcastVehicle(v);
                         else transport->SendToHost(MakeVehicleAction(1, v.id));
                     } else {
@@ -3243,6 +3296,9 @@ void main()
                             Vehicle &v = vehicles[static_cast<size_t>(best)];
                             v.driverId = localId;
                             drivingVehicle = best;
+                            chaseInit = false;
+                            orbitYaw = 0.0f;
+                            orbitPitch = 0.0f;
                             localBody.vel = {0, 0, 0};
                             if (isHost) BroadcastVehicle(v);
                             else transport->SendToHost(MakeVehicleAction(0, v.id));
@@ -3376,6 +3432,7 @@ void main()
                 touch.reloadQueued = false;
                 bool firing = ((IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden()) ||
                                  (touchMode && touch.fire)) &&
+                              drivingVehicle < 0 &&
                               localAlive && !chatting && !consoleOpen && reloadTimer <= 0.0f;
                 if (firing && fireCooldown <= 0.0f) {
                     if (localWeapon == WeaponId::Rpg) {
@@ -3548,6 +3605,37 @@ void main()
             cam.up = {0, 1, 0};
             camFwd = Normalize(target - camPos);
             cam.fovy = 60.0f;
+        } else if (drivingVehicle >= 0 && drivingVehicle < static_cast<int>(vehicles.size()) &&
+                   localAlive) {
+            // Third-person chase camera: behind/above the car, smoothed,
+            // pulled in front of walls. Driver model stays hidden and the
+            // gun/crosshair are not drawn (no shooting from cars).
+            const Vehicle &v = vehicles[static_cast<size_t>(drivingVehicle)];
+            orbitYaw *= std::exp(-1.4f * dt);
+            orbitPitch *= std::exp(-2.0f * dt);
+            const float speedAbs = std::abs(v.speed);
+            const float dist = 7.0f + speedAbs * 0.10f;
+            const float camYaw = v.yaw + orbitYaw;
+            Vec3 back{std::sin(camYaw), 0.0f, -std::cos(camYaw)};
+            Vec3 anchor = v.pos + Vec3{0, 1.3f, 0};
+            Vec3 desired = anchor - back * dist + Vec3{0, 2.2f + orbitPitch * 5.0f, 0};
+            Vec3 toCam = desired - anchor;
+            const float camLen = Length(toCam);
+            if (camLen > 0.01f) {
+                RayHit wh = RaycastMap(map, anchor, toCam / camLen, camLen);
+                if (wh.hit && wh.t < camLen)
+                    desired = anchor + (toCam / camLen) * std::max(wh.t * 0.85f, 1.6f);
+            }
+            if (!chaseInit) { chaseCamPos = desired; chaseInit = true; }
+            chaseCamPos = LerpVec(chaseCamPos, desired, 1.0f - std::exp(-9.0f * dt));
+            camPos = chaseCamPos;
+            Vec3 tgt = v.pos + Vec3{0, 1.25f, 0} + VehicleForward(v.yaw) * 2.5f;
+            camFwd = Normalize(tgt - camPos);
+            camRoll = 0.0f;
+            cam.position = ToRay(camPos);
+            cam.target = ToRay(camPos + camFwd);
+            cam.up = {0, 1, 0};
+            cam.fovy = 75.0f + std::min(8.0f, speedAbs * 0.30f);
         } else {
             camPos = localBody.Eye();
             // Head bob (camera-only): stride bob while grounded, landing dip,
@@ -3990,8 +4078,9 @@ void main()
             DrawCube(ToRay(p.pos), p.size, p.size, p.size, col);
         }
 
-        // First-person viewmodel weapon.
-        if ((state == AppState::InGame || state == AppState::Paused) && localAlive) {
+        // First-person viewmodel weapon (hidden while driving).
+        if ((state == AppState::InGame || state == AppState::Paused) && localAlive &&
+            drivingVehicle < 0) {
             float bobPhase = localBody.walkPhase;
             float bobY = std::sin(bobPhase * 2.0f) * 0.012f;
             float bobX = std::cos(bobPhase) * 0.008f;
@@ -4209,7 +4298,8 @@ void main()
                     }
                 }
 
-                // Crosshair.
+                // Crosshair (hidden while driving - no shooting from cars).
+                if (drivingVehicle < 0) {
                 float spd = std::sqrt(localBody.vel.x * localBody.vel.x +
                                       localBody.vel.z * localBody.vel.z);
                 float gap = 7.0f + spd * 1.6f + recoil * 7.0f + bloom * 260.0f;
@@ -4229,6 +4319,7 @@ void main()
                     DrawLineEx({cx + d1, cy - d1}, {cx + d2, cy - d2}, 2.5f, hm);
                     DrawLineEx({cx - d2, cy + d2}, {cx - d1, cy + d1}, 2.5f, hm);
                     DrawLineEx({cx + d1, cy + d1}, {cx + d2, cy + d2}, 2.5f, hm);
+                }
                 }
                 if (lastDamageAge < 1.4f) {
                     float a = lastDamageRelAngle;
@@ -4359,6 +4450,16 @@ void main()
             }
 
             // Minimap (top-left).
+            if (showFps && state == AppState::InGame) {
+                char fpsBuf[128];
+                if (isHost)
+                    std::snprintf(fpsBuf, sizeof(fpsBuf), "FPS %d \xC2\xB7 %.1f ms \xC2\xB7 bots %zu (active %zu)",
+                                  GetFPS(), GetFrameTime() * 1000.0f, bots.size(), activeBotIds.size());
+                else
+                    std::snprintf(fpsBuf, sizeof(fpsBuf), "FPS %d \xC2\xB7 %.1f ms",
+                                  GetFPS(), GetFrameTime() * 1000.0f);
+                DrawText(fpsBuf, 18, 12, 18, Color{200, 230, 255, 235});
+            }
             if (settings.showMinimap) {
                 float ms = 158.0f;
                 float mx = 18, my = 52;
