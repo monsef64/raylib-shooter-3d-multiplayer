@@ -99,6 +99,11 @@ offline mode with bots so it is always immediately playable.
   vision-cone combat) so matches are testable solo and against friends.
 - **LAN fallback** — same wire protocol over UDP with broadcast discovery
   (`255.255.255.255:7777`) and manual `IP:PORT` connect when Steam is unavailable.
+- **FBX first-person viewmodels (optional)** — drop in your own FPS
+  arms + weapon `.fbx` packs (rigged mesh + animation stacks) and they replace
+  the built-in box viewmodels per weapon, animated for idle/shoot/reload/equip.
+  Loaded with the vendored [ufbx](https://github.com/ufbx/ufbx) library;
+  see [FBX viewmodel weapons](#fbx-viewmodel-weapons-ufbx) below.
 
 ## Controls
 
@@ -119,6 +124,75 @@ offline mode with bots so it is always immediately playable.
 
 CLI helpers: `./blockyard3d --offline [--bots N]`, `--host`, `--connect 192.168.1.5[:7777]`,
 `--name <name>`.
+
+## FBX viewmodel weapons (ufbx)
+
+raylib itself cannot load `.fbx`, so this game vendors
+[ufbx](https://github.com/ufbx/ufbx) (single-file C loader, MIT/public-domain,
+see `third_party/ufbx/`) and loads first-person arms/weapon packs through it.
+Without any files present the game looks exactly as before (box viewmodels).
+
+### Adding a pack
+
+Put one rigged scene per weapon in `assets/models/viewmodels/`:
+
+| File | Weapon |
+|---|---|
+| `m4.fbx` | M4 |
+| `pistol.fbx` | pistol |
+| `katana.fbx` | katana |
+| `rpg.fbx` | RPG |
+
+Each file should contain the arms + weapon meshes, their shared skeleton and
+the animation stacks. Diffuse textures are picked up automatically: embedded
+FBX textures, or external image files next to the `.fbx` referenced by the
+material. Models are converted to a right-handed Y-up space in metres
+(centimetre/inches exports are rescaled); for Blender-exported packs the
+model's +X-right/+Y-up/-Z-muzzle convention matches the camera directly.
+
+Animation stacks are matched **by name** (case-insensitive substring):
+
+| Slot | Name contains |
+|---|---|
+| idle (looping) | `idle`, `default`, `neutral`, `stand` |
+| shoot / fire | `shoot`, `shot`, `fire` |
+| reload | `reload` |
+| equip | `equip`, `draw`, `raise`, `switch`, `deploy` |
+| katana swing | `swing`, `slash`, `attack`, `chop`, `stab` |
+
+If there is no `idle`-named stack, the first stack loops as idle. One-shots
+(shoot/reload/equip) play once on the matching action and fall back to idle.
+For the katana without a swing animation the swing is procedural.
+
+### Console commands (`` ` ``)
+
+```text
+viewmodel                              status of all four weapons + tune
+loadviewmodel m4 C:\packs\fps\rifle.fbx   load any path (saved to save.cfg)
+unloadviewmodel m4 | all               back to the box viewmodel
+vm_anim                                list the current weapon's animations
+vm_play fire                           play a matching animation once
+vm_offset 0.05 -0.02 0.10              nudge placement (metres, camera space)
+vm_rotate 0 180 0                      yaw/pitch/roll in degrees
+vm_scale 1.2                           uniform scale
+vm_reset                               back to defaults
+```
+
+`loadviewmodel` paths (and all `vm_*` tuning) persist in `save.cfg`, so a
+pack outside the repo folder works too. Use the tune commands when a model
+faces the wrong way, sits too high/low or is the wrong size for your pack —
+every pack assumes a slightly different origin.
+
+### Notes and limits
+
+- First-person viewmodel for the **local** player only; remote players/bots
+  keep their current appearance.
+- Top-4 bone influences per vertex; one skin deformer per mesh (the first);
+  blend shapes and vertex-cache (`.fbxcache`) deformation are not evaluated.
+- Bring your own pack: only import FBX files you have the rights to use.
+- Android: the files must exist under `assets/models/viewmodels/` at APK
+  build time to be bundled (or use embedded textures), since the game can
+  only read plain files on device.
 
 ## Building
 
@@ -235,5 +309,6 @@ Design choices worth knowing:
 ## Credits / licenses
 
 - [raylib](https://github.com/raysan5/raylib) 5.5 and [raygui](https://github.com/raysan5/raygui) 5.0 — MIT/zlib (raygui vendored in `third_party/raygui/`).
+- [ufbx](https://github.com/ufbx/ufbx) 0.25.0 — MIT / public-domain (vendored in `third_party/ufbx/`, see `UPSTREAM.txt` there for the pinned commit). Two tiny `.fbx` test fixtures in `tests/fixtures/` come from ufbx's own test data.
 - Steamworks SDK — © Valve Corporation; not redistributed in this repo (fetched locally by the script above, git-ignored).
 - Game code and generated sounds in this repo: MIT.

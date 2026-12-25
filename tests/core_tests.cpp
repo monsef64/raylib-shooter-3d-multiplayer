@@ -9,6 +9,7 @@
 
 #include "../src/core/audio_synth.h"
 #include "../src/core/bot_vision.h"
+#include "../src/core/fbx_model.h"
 #include "../src/core/bot_skill.h"
 #include "../src/core/vehicles.h"
 #include "../src/core/weapons.h"
@@ -438,6 +439,13 @@ static void TestSettings() {
     s.vsync = false;
     s.jumpKey = 44;    // ',' rebound
     s.interactKey = 75; // 'K'
+    s.viewmodelM4 = "assets/models/viewmodels/m4.fbx";
+    s.viewmodelRpg = "C:/packs/rpg.fbx";
+    s.vmOffsetX = 0.25f;
+    s.vmOffsetY = -0.1f;
+    s.vmYawDeg = 90.0f;
+    s.vmPitchDeg = -12.5f;
+    s.vmScale = 1.5f;
     CHECK(s.Save(path));
     Settings loaded;
     CHECK(loaded.Load(path));
@@ -457,19 +465,183 @@ static void TestSettings() {
     CHECK(Settings().lightShafts); // on by default
     CHECK(loaded.jumpKey == 44 && loaded.interactKey == 75);
     CHECK(Settings().jumpKey == 32); // SPACE by default
+    CHECK(loaded.viewmodelM4 == "assets/models/viewmodels/m4.fbx");
+    CHECK(loaded.viewmodelRpg == "C:/packs/rpg.fbx");
+    CHECK(loaded.viewmodelPistol.empty()); // unset paths stay empty (= auto-discover)
+    CHECK_NEAR(loaded.vmOffsetX, 0.25f, 1e-4f);
+    CHECK_NEAR(loaded.vmOffsetY, -0.1f, 1e-4f);
+    CHECK_NEAR(loaded.vmYawDeg, 90.0f, 1e-4f);
+    CHECK_NEAR(loaded.vmPitchDeg, -12.5f, 1e-4f);
+    CHECK_NEAR(loaded.vmScale, 1.5f, 1e-4f);
+    CHECK(Settings().vmScale == 1.0f && Settings().viewmodelM4.empty());
     std::remove(path);
 
     // Out-of-range values are clamped on load.
     {
         std::ofstream out("core_test_bad.cfg");
-        out << "volume=9\nbots=9999999\nmouse_sens=-5\nmap=99\nkey_jump=99999\n";
+        out << "volume=9\nbots=9999999\nmouse_sens=-5\nmap=99\nkey_jump=99999\n"
+               "vm_scale=99\nvm_offset_x=55\nvm_yaw=9999\n";
     }
     Settings clamped;
     CHECK(clamped.Load("core_test_bad.cfg"));
     CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots == 100000);
     CHECK(clamped.mapId == 1); // out-of-range map clamped to City
     CHECK(clamped.jumpKey == 1024); // key codes clamped
+    CHECK(clamped.vmScale == 10.0f && clamped.vmOffsetX == 2.0f && clamped.vmYawDeg == 360.0f);
     std::remove("core_test_bad.cfg");
+}
+
+#ifndef BLOCKYARD_FBX_FIXTURES
+    #define BLOCKYARD_FBX_FIXTURES "tests/fixtures"
+#endif
+
+static bool AllFinite(const std::vector<float> &v) {
+    for (float f : v)
+        if (!std::isfinite(f)) return false;
+    return true;
+}
+
+static void TestFbxModels() {
+    // -- matrix helpers ---------------------------------------------------
+    {
+        FbxMat4 id = FbxMat4::Identity();
+        float qi[4] = {0, 0, 0, 1};
+        FbxMat4 trs = FbxMat4FromTRS({1, 2, 3}, qi, {2, 2, 2});
+        Vec3 p = FbxMat4TransformPoint(trs, {1, 0, 0});
+        CHECK_NEAR(p.x, 3.0f, 1e-5f);
+        CHECK_NEAR(p.y, 2.0f, 1e-5f);
+        CHECK_NEAR(p.z, 3.0f, 1e-5f);
+        FbxMat4 prod = FbxMat4Mul(id, trs);
+        Vec3 p2 = FbxMat4TransformPoint(prod, {1, 0, 0});
+        CHECK_NEAR(p2.x, p.x, 1e-6f);
+        CHECK_NEAR(p2.y, p.y, 1e-6f);
+        // 90 degrees about +Y maps +X to -Z.
+        float half = std::sin(0.78539816f);
+        float qy[4] = {0, half, 0, std::cos(0.78539816f)};
+        Vec3 r = FbxMat4TransformPoint(FbxMat4FromTRS({0, 0, 0}, qy, {1, 1, 1}), {1, 0, 0});
+        CHECK_NEAR(r.x, 0.0f, 1e-5f);
+        CHECK_NEAR(r.z, -1.0f, 1e-5f);
+    }
+
+    // -- animation name classification -------------------------------------
+    CHECK(ClassifyFbxAnim("Idle") == FbxAnimKind::Idle);
+    CHECK(ClassifyFbxAnim("Rifle_Fire") == FbxAnimKind::Shoot);
+    CHECK(ClassifyFbxAnim("pistol_shoot") == FbxAnimKind::Shoot);
+    CHECK(ClassifyFbxAnim("reload_anim") == FbxAnimKind::Reload);
+    CHECK(ClassifyFbxAnim("idle_reload") == FbxAnimKind::Reload); // reload wins over idle
+    CHECK(ClassifyFbxAnim("Equip") == FbxAnimKind::Equip);
+    CHECK(ClassifyFbxAnim("draw_weapon") == FbxAnimKind::Equip);
+    CHECK(ClassifyFbxAnim("katana_slash") == FbxAnimKind::Swing);
+    CHECK(ClassifyFbxAnim("Inspect") == FbxAnimKind::Inspect);
+    CHECK(ClassifyFbxAnim("Take 001") == FbxAnimKind::None);
+    CHECK(ClassifyFbxAnim("Wiggle") == FbxAnimKind::None);
+
+    std::string fixDir = BLOCKYARD_FBX_FIXTURES;
+
+    // -- missing file is a clean error -------------------------------------
+    {
+        FbxModel bad = LoadFbxModel(fixDir + "/definitely_missing_12345.fbx");
+        CHECK(!bad.ok);
+        CHECK(!bad.error.empty());
+    }
+
+    // -- static textured cube ----------------------------------------------
+    {
+        FbxModel cube = LoadFbxModel(fixDir + "/cube_texture.fbx");
+        CHECK(cube.ok);
+        if (cube.ok) {
+            CHECK(!cube.parts.empty());
+            CHECK(cube.TriangleCount() == 12);
+            CHECK(cube.boundsMax.x > cube.boundsMin.x);
+            CHECK(cube.boundsMax.y > cube.boundsMin.y);
+            CHECK(cube.boundsMax.z > cube.boundsMin.z);
+            CHECK(!cube.Skinned());
+            CHECK(cube.animations.size() >= 1); // "Take 001" node animation
+            CHECK(cube.nodeCount >= 2);
+            const FbxPart &part = cube.parts[0];
+            CHECK(!part.vertices.empty());
+            CHECK(part.indices.size() == part.vertices.size() || part.indices.size() == 36);
+            // Phong diffuse grey from the fixture material.
+            CHECK_NEAR(part.diffuse[0], 0.588f, 0.02f);
+            CHECK_NEAR(part.diffuse[1], 0.588f, 0.02f);
+            // The fixture's diffuse texture connection is disabled in-file.
+            CHECK(part.texturePath.empty());
+            CHECK(part.textureData.empty());
+            // Bind-pose skinning of a static part: finite, right count.
+            std::vector<FbxMat4> world;
+            FbxEvaluateNodes(cube, -1, 0.0, world);
+            CHECK(static_cast<int>(world.size()) == cube.nodeCount);
+            std::vector<float> pos, nrm;
+            FbxSkinPart(cube, part, world, pos, nrm);
+            CHECK(pos.size() == part.vertices.size() * 3);
+            CHECK(nrm.size() == part.vertices.size() * 3);
+            CHECK(AllFinite(pos));
+            CHECK(AllFinite(nrm));
+            // Evaluating the node animation also stays finite.
+            FbxEvaluateNodes(cube, 0, cube.animations[0].timeEnd, world);
+            FbxSkinPart(cube, part, world, pos, nrm);
+            CHECK(AllFinite(pos));
+        }
+    }
+
+    // -- skinned mesh with named animations ---------------------------------
+    {
+        FbxModel skin = LoadFbxModel(fixDir + "/sausage_skinned_anim.fbx");
+        CHECK(skin.ok);
+        if (skin.ok) {
+            CHECK(skin.Skinned());
+            CHECK(skin.skinDeformers.size() == 1);
+            CHECK(skin.skinDeformers[0].clusters.size() >= 3);
+            CHECK(skin.TriangleCount() == 576);
+            CHECK(skin.animations.size() >= 3); // Base / Spin / Wiggle
+            CHECK(FbxFindAnimation(skin, FbxAnimKind::Idle) == -1); // none named idle
+            int spin = -1, wiggle = -1;
+            for (size_t i = 0; i < skin.animations.size(); i++) {
+                if (skin.animations[i].name.find("Spin") != std::string::npos) spin = static_cast<int>(i);
+                if (skin.animations[i].name.find("Wiggle") != std::string::npos) wiggle = static_cast<int>(i);
+            }
+            CHECK(spin >= 0);
+            CHECK(wiggle >= 0);
+
+            const FbxPart &part = skin.parts[0];
+            CHECK(part.skinDeformer == 0);
+            // Skin weights are normalized on the first vertices.
+            float wsum = 0.0f;
+            if (!part.vertices.empty())
+                for (float w : part.vertices[0].boneWeight) wsum += w;
+            CHECK_NEAR(wsum, 1.0f, 0.01f);
+
+            std::vector<FbxMat4> world;
+            std::vector<float> bindPos, bindNrm, animPos, animNrm;
+            FbxEvaluateNodes(skin, -1, 0.0, world);
+            FbxSkinPart(skin, part, world, bindPos, bindNrm);
+            CHECK(AllFinite(bindPos));
+            CHECK(AllFinite(bindNrm));
+
+            // The Spin stack must actually move skinned vertices.
+            const FbxAnimation &spinAnim = skin.animations[static_cast<size_t>(spin)];
+            CHECK(spinAnim.timeEnd > spinAnim.timeBegin);
+            CHECK(spinAnim.numFrames >= 2);
+            FbxEvaluateNodes(skin, spin, spinAnim.timeEnd, world);
+            FbxSkinPart(skin, part, world, animPos, animNrm);
+            CHECK(AllFinite(animPos));
+            float maxMove = 0.0f;
+            for (size_t i = 0; i + 2 < bindPos.size(); i += 3) {
+                float dx = animPos[i] - bindPos[i];
+                float dy = animPos[i + 1] - bindPos[i + 1];
+                float dz = animPos[i + 2] - bindPos[i + 2];
+                maxMove = std::max(maxMove, std::sqrt(dx * dx + dy * dy + dz * dz));
+            }
+            CHECK(maxMove > 0.001f);
+
+            // Mid-Wiggle also evaluates finitely (interpolated between frames).
+            const FbxAnimation &wig = skin.animations[static_cast<size_t>(wiggle)];
+            FbxEvaluateNodes(skin, wiggle, (wig.timeBegin + wig.timeEnd) * 0.5, world);
+            FbxSkinPart(skin, part, world, animPos, animNrm);
+            CHECK(AllFinite(animPos));
+            CHECK(AllFinite(animNrm));
+        }
+    }
 }
 
 static void TestBhop() {
@@ -747,6 +919,7 @@ int main() {
     TestProtocol();
     TestAudio();
     TestSettings();
+    TestFbxModels();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) std::printf("ALL CORE TESTS PASSED\n");
     return g_failures == 0 ? 0 : 1;

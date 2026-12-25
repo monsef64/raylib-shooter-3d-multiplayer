@@ -25,6 +25,20 @@ struct Settings {
     int leanLeftKey = 81;   // Q
     int leanRightKey = 69;  // E
     int interactKey = 70;   // F (vehicles) // enhanced textures/sky/fog (off by default)
+    // FBX first-person viewmodels (ufbx). Empty path = auto-discover
+    // assets/models/viewmodels/<weapon>.fbx at startup. The vm_* tune is
+    // applied in camera space on top of the built-in gun placement.
+    std::string viewmodelM4;
+    std::string viewmodelPistol;
+    std::string viewmodelKatana;
+    std::string viewmodelRpg;
+    float vmOffsetX = 0.0f; // metres right
+    float vmOffsetY = 0.0f; // metres up
+    float vmOffsetZ = 0.0f; // metres forward
+    float vmYawDeg = 0.0f;
+    float vmPitchDeg = 0.0f;
+    float vmRollDeg = 0.0f;
+    float vmScale = 1.0f;
 
     bool Load(const std::string &path = "save.cfg");
     bool Save(const std::string &path = "save.cfg") const;
