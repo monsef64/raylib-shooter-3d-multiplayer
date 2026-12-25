@@ -1794,7 +1794,8 @@ void main()
                 if (isHost) break;
                 VehicleSyncMsg vs;
                 if (ParseVehicleSync(msg.data, vs)) {
-                    if (vs.id >= vehicles.size())
+                    const bool freshVeh = vs.id >= vehicles.size();
+                    if (freshVeh)
                         vehicles.resize(static_cast<size_t>(vs.id) + 1);
                     Vehicle &v = vehicles[vs.id];
                     v.id = vs.id;
@@ -1813,6 +1814,7 @@ void main()
                         v.speed = vs.speed;
                     }
                     v.driverId = vs.driverId;
+                    if (freshVeh) { v.renderPos = v.pos; v.renderYaw = v.yaw; }
                 }
                 break;
             }
@@ -2459,6 +2461,7 @@ void main()
             AddConsoleLine("  heal              full health / respawn if dead (host/offline)");
             AddConsoleLine("  kill              suicide (host/offline)");
             AddConsoleLine("  addbot [n]        add n bots (host/offline)");
+            AddConsoleLine("  spawnvehicle      spawn a car behind you (host/offline)");
           AddConsoleLine("  botskill <level>  novice|average|veteran|elite (host)");
             AddConsoleLine("  map / version / echo <text> / clear");
         } else if (cmd == "clear") {
@@ -2581,6 +2584,41 @@ void main()
                                    std::to_string(bots.size()) + "/" +
                                    std::to_string(kMaxBots) + ".",
                                added > 0 ? 1 : 2);
+            }
+        } else if (cmd == "spawnvehicle" || cmd == "vehicle") {
+            if (!isHost) { hostOnly(); }
+            else if (!LocalEnt() || !LocalEnt()->alive) {
+                AddConsoleLine("You must be alive to spawn a vehicle.", 3);
+            } else if (vehicles.size() >= 250) {
+                AddConsoleLine("Vehicle limit reached (250).", 3);
+            } else {
+                Vec3 fwd{std::sin(localBody.yaw), 0.0f, -std::cos(localBody.yaw)};
+                Vec3 right = RightFromYaw(localBody.yaw);
+                Vehicle v;
+                v.id = static_cast<uint8_t>(vehicles.size());
+                v.yaw = localBody.yaw;
+                v.colorIdx = static_cast<uint8_t>(rng() % 6);
+                bool placed = false;
+                const float lateral[3] = {0.0f, -3.0f, 3.0f};
+                for (float lat : lateral) {
+                    Vec3 cand = localBody.pos - fwd * 5.0f + right * lat;
+                    cand.y = GroundTopAt(map, cand.x, cand.z, kVehicleHalf, localBody.pos.y);
+                    if (!BodyCollides(map, {cand.x, cand.y + 0.1f, cand.z}, 1.4f)) {
+                        v.pos = cand;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) {
+                    AddConsoleLine("No room behind you for a vehicle.", 3);
+                } else {
+                    v.renderPos = v.pos;
+                    v.renderYaw = v.yaw;
+                    vehicles.push_back(v);
+                    if (!offline) BroadcastVehicle(vehicles.back());
+                    AddConsoleLine("Vehicle spawned behind you (id " +
+                                       std::to_string(static_cast<int>(v.id)) + ").", 1);
+                }
             }
         } else if (cmd == "map") {
             AddConsoleLine(std::string("Map: ") + map.name + " (" +
@@ -3488,11 +3526,11 @@ void main()
                          Color{38, 84, 120, 255});
             }
         } else if (useReal) {
-            DrawTexturedBox(gfx.groundModel, {0, -0.07f, 0}, {500.0f, 0.12f, 500.0f}, Color{92, 104, 78, 255});
+            DrawTexturedBox(gfx.groundModel, {0, -0.19f, 0}, {500.0f, 0.12f, 500.0f}, Color{92, 104, 78, 255});
             DrawTexturedBox(gfx.groundModel, {0, -0.01f, 0}, {2 * H + 1.0f, 0.04f, 2 * H + 1.0f},
                             Color{104, 108, 116, 255});
         } else {
-            DrawCube({0, -0.07f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
+            DrawCube({0, -0.19f, 0}, 500.0f, 0.12f, 500.0f, Color{92, 104, 78, 255});
             DrawCube({0, -0.01f, 0}, 2 * H + 1.0f, 0.04f, 2 * H + 1.0f, Color{96, 100, 108, 255});
         }
         // Yard stripes for scale (classic small arena only; the island has
@@ -3712,6 +3750,19 @@ void main()
         ClearBackground(realisticOn ? Color{178, 205, 226, 255} : Color{116, 152, 186, 255});
 
         BeginMode3D(cam);
+        {   // Depth precision: raylib's default near/far (0.01/1000) leaves
+            // ~1 m of depth ambiguity at 400 m, so near-coplanar ground
+            // decals/numbers shimmer (flashing). Use near=0.15, far=9000 for
+            // the main pass only (the shadow pass keeps its own frustum).
+            const double zNear = 0.15, zFar = 9000.0;
+            const double aspect = static_cast<double>(sw) / static_cast<double>(sh);
+            const double top = zNear * std::tan(static_cast<double>(cam.fovy) * 0.5 * (3.14159265 / 180.0));
+            const double right = top * aspect;
+            rlMatrixMode(RL_PROJECTION);
+            rlLoadIdentity();
+            rlFrustum(-right, right, -top, top, zNear, zFar);
+            rlMatrixMode(RL_MODELVIEW);
+        }
         if (realisticOn) {
             // Gradient sky dome centred on the camera, plus sun and cloud puffs.
             // Drawn first with the depth mask off; the solid world overwrites it.
@@ -3861,7 +3912,7 @@ void main()
                                   ? std::sin((1.0f - reloadTimer / rt) * 3.14159f) * 0.16f : 0.0f;
             Vec3 gunBase = camPos + camRight * (0.24f + bobX - leanVal * 0.05f) +
                            camUp * (-0.21f + bobY - reloadDip) +
-                           camFwd * (0.48f - recoil * 0.07f - gunKick * 0.045f);
+                           camFwd * (0.54f - recoil * 0.07f - gunKick * 0.045f);
             float pitch = localBody.pitch + recoil * 0.03f + recoilPitchOff * 0.7f + gunKick * 0.012f;
             Color gunCol{42, 44, 50, 255};
             Color accent{96, 100, 110, 255};
