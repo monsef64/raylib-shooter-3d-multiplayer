@@ -34,9 +34,9 @@ struct WeaponDef {
 inline constexpr WeaponDef kWeaponDefs[static_cast<size_t>(WeaponId::Count)] = {
     // name      interval  mag  reload  dmg  head  spread  hitscan  range
     {"M4",     0.11f,    30,  1.3f,   25,  55,  0.006f, true,    200.0f,
-     0.0055f, {0.0f, -0.0008f, 0.0012f, -0.0016f, 0.0020f, -0.0024f, 0.0028f}, 0.0012f, 0.0035f, 0.018f, 6.0f},
+     0.0055f, {0.0f, -0.0008f, 0.0012f, -0.0016f, 0.0020f, -0.0024f, 0.0028f}, 0.0012f, 0.0035f, 0.018f, 5.0f},
     {"PISTOL", 0.30f,    12,  1.0f,   34,  75,  0.004f, true,    200.0f,
-     0.010f,  {0.0f, -0.0010f, 0.0010f, -0.0010f, 0.0010f, 0.0f, 0.0f}, 0.0015f, 0.004f, 0.012f, 9.0f},
+     0.010f,  {0.0f, -0.0010f, 0.0010f, -0.0010f, 0.0010f, 0.0f, 0.0f}, 0.0015f, 0.004f, 0.012f, 7.5f},
     {"KATANA", 0.45f,     0,  0.0f,   55,  55,  0.0f,    false,   2.4f},
     {"RPG",    0.90f,     1,  2.2f,    0,   0,  0.0f,    false,   200.0f},
 };

@@ -542,6 +542,8 @@ GameMap BuildArenaMap() {
     // Two parked vehicles (mid-edge, clear of spawns).
     m.vehicles.push_back({{-28, 0, -10}, 0.4f, 1});
     m.vehicles.push_back({{28, 0, 10}, -2.4f, 3});
+    m.vehicles.push_back({{24, 0, -20}, 0.0f, 4});   // east lane (verified clear)
+    m.vehicles.push_back({{-24, 0, 20}, 3.14159f, 5}); // west lane, facing south
 
     // ---- Spawn points (8, well inside the walls) ----------------------------
     m.spawns = {{0, 0, -27}, {0, 0, 27}, {-27, 0, 0}, {27, 0, 0},

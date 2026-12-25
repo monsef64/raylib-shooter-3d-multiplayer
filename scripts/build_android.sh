@@ -22,7 +22,7 @@ NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK:-}}"
 [ -n "$SDK" ] || { echo "ANDROID_SDK_ROOT is not set" >&2; exit 1; }
 [ -n "$NDK" ] || { echo "ANDROID_NDK_HOME is not set" >&2; exit 1; }
 
-ABIS="${ANDROID_ABIS:-arm64-v8a armeabi-v7a}"
+ABIS="${ANDROID_ABIS:-arm64-v8a}"
 MIN_API="${ANDROID_MIN_API:-21}"     # native compile floor (matches manifest)
 JAR_API="${ANDROID_API:-35}"         # platform jar used by aapt2
 BT="$(ls -d "$SDK"/build-tools/*/ | sort -V | tail -1)"
@@ -61,14 +61,30 @@ done
 "$BT/zipalign" -f -P 16 -v 4 "$OUT/base.apk" "$OUT/aligned.apk"
 "$BT/zipalign" -c -P 16 -v 4 "$OUT/aligned.apk"
 
-KEYSTORE="$OUT/debug.keystore"
-if [ ! -f "$KEYSTORE" ]; then
-    keytool -genkeypair -keystore "$KEYSTORE" -storepass android \
-        -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
-        -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+# Signing: CI provides a STABLE release keystore via GitHub Secrets
+# (ANDROID_KEYSTORE_B64/PASSWORD/ALIAS) so updates install over previous
+# versions. Local builds without it fall back to an ephemeral debug key.
+SIGN_ARGS=()
+if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+    KEYSTORE="$OUT/release.keystore"
+    printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+    KEY_ALIAS="${ANDROID_KEY_ALIAS:-blockyard}"
+    echo "signing with release keystore (alias $KEY_ALIAS)"
+    SIGN_ARGS+=(--ks "$KEYSTORE" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS"
+                --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD:-}"
+                --key-pass "pass:${ANDROID_KEYSTORE_PASSWORD:-}")
+else
+    KEYSTORE="$OUT/debug.keystore"
+    if [ ! -f "$KEYSTORE" ]; then
+        keytool -genkeypair -keystore "$KEYSTORE" -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+    fi
+    echo "signing with ephemeral debug key (local build)"
+    SIGN_ARGS+=(--ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android)
 fi
 # v1+v2+v3: v1 keeps API 21-23 devices installable, v2/v3 for modern ones.
-"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+"$BT/apksigner" sign "${SIGN_ARGS[@]}" \
     --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
     --out "$OUT/blockyard3d-android.apk" "$OUT/aligned.apk"
 "$BT/apksigner" verify --verbose --print-certs "$OUT/blockyard3d-android.apk" | head -8

@@ -24,9 +24,15 @@ jobs:
       - name: Set up Android SDK + NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;26.3.11579264"
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.1.12297006"
 
       - name: Build APK
+        env:
+          # Stable release signing key (GitHub Secrets) so APK updates install
+          # cleanly over previous versions. Empty in forks -> debug key.
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: blockyard
         run: ./scripts/build_android.sh
 
       - name: Upload APK artifact
