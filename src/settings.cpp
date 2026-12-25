@@ -41,6 +41,17 @@ bool Settings::Load(const std::string &path) {
             else if (key == "key_lean_l") leanLeftKey = std::stoi(val);
             else if (key == "key_lean_r") leanRightKey = std::stoi(val);
             else if (key == "key_interact") interactKey = std::stoi(val);
+            else if (key == "viewmodel_m4") viewmodelM4 = val;
+            else if (key == "viewmodel_pistol") viewmodelPistol = val;
+            else if (key == "viewmodel_katana") viewmodelKatana = val;
+            else if (key == "viewmodel_rpg") viewmodelRpg = val;
+            else if (key == "vm_offset_x") vmOffsetX = std::stof(val);
+            else if (key == "vm_offset_y") vmOffsetY = std::stof(val);
+            else if (key == "vm_offset_z") vmOffsetZ = std::stof(val);
+            else if (key == "vm_yaw") vmYawDeg = std::stof(val);
+            else if (key == "vm_pitch") vmPitchDeg = std::stof(val);
+            else if (key == "vm_roll") vmRollDeg = std::stof(val);
+            else if (key == "vm_scale") vmScale = std::stof(val);
             else if (key == "show_minimap") showMinimap = (val == "1" || val == "true");
             else if (key == "realistic_graphics") realisticGraphics = (val == "1" || val == "true");
         } catch (...) {
@@ -60,6 +71,15 @@ bool Settings::Load(const std::string &path) {
     leanLeftKey = clampKey(leanLeftKey);
     leanRightKey = clampKey(leanRightKey);
     interactKey = clampKey(interactKey);
+    auto clampVmOffset = [](float v) { return std::max(-2.0f, std::min(2.0f, v)); };
+    vmOffsetX = clampVmOffset(vmOffsetX);
+    vmOffsetY = clampVmOffset(vmOffsetY);
+    vmOffsetZ = clampVmOffset(vmOffsetZ);
+    auto clampVmAngle = [](float v) { return std::max(-360.0f, std::min(360.0f, v)); };
+    vmYawDeg = clampVmAngle(vmYawDeg);
+    vmPitchDeg = clampVmAngle(vmPitchDeg);
+    vmRollDeg = clampVmAngle(vmRollDeg);
+    vmScale = std::max(0.01f, std::min(10.0f, vmScale));
     return true;
 }
 
@@ -82,6 +102,17 @@ bool Settings::Save(const std::string &path) const {
     out << "key_lean_l=" << leanLeftKey << "\n";
     out << "key_lean_r=" << leanRightKey << "\n";
     out << "key_interact=" << interactKey << "\n";
+    out << "viewmodel_m4=" << viewmodelM4 << "\n";
+    out << "viewmodel_pistol=" << viewmodelPistol << "\n";
+    out << "viewmodel_katana=" << viewmodelKatana << "\n";
+    out << "viewmodel_rpg=" << viewmodelRpg << "\n";
+    out << "vm_offset_x=" << vmOffsetX << "\n";
+    out << "vm_offset_y=" << vmOffsetY << "\n";
+    out << "vm_offset_z=" << vmOffsetZ << "\n";
+    out << "vm_yaw=" << vmYawDeg << "\n";
+    out << "vm_pitch=" << vmPitchDeg << "\n";
+    out << "vm_roll=" << vmRollDeg << "\n";
+    out << "vm_scale=" << vmScale << "\n";
     out << "show_minimap=" << (showMinimap ? 1 : 0) << "\n";
     out << "realistic_graphics=" << (realisticGraphics ? 1 : 0) << "\n";
     return true;

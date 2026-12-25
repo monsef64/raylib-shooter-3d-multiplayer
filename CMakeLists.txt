@@ -98,10 +98,19 @@ set(_game_sources
     src/core/protocol.cpp
     src/core/player_physics.cpp
     src/core/audio_synth.cpp
+    src/core/fbx_model.cpp # FBX viewmodels: CPU loader/animation (ufbx)
+    src/fbx_bridge.cpp     # FBX viewmodels: raylib meshes + skinning uploads
+    third_party/ufbx/ufbx.c # vendored ufbx 0.25.0 (MIT/public-domain)
     src/net/transport_lan.cpp
     src/net/transport_steam.cpp # empty TU unless RC_USE_STEAM is defined
     src/ui/ui.cpp
 )
+# ufbx is a large third-party C file: don't drown the build log in its warnings.
+if(MSVC)
+    set_source_files_properties(third_party/ufbx/ufbx.c PROPERTIES COMPILE_OPTIONS "/W0")
+else()
+    set_source_files_properties(third_party/ufbx/ufbx.c PROPERTIES COMPILE_OPTIONS "-w")
+endif()
 if(ANDROID)
     # NativeActivity loads the game library by name (see android/AndroidManifest.xml).
     add_library(blockyard3d SHARED ${_game_sources})
@@ -111,6 +120,7 @@ endif()
 target_include_directories(blockyard3d PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/third_party/raygui
+    ${CMAKE_SOURCE_DIR}/third_party/ufbx
 )
 target_link_libraries(blockyard3d PRIVATE raylib)
 if(ANDROID AND ANDROID_ABI MATCHES "64")
@@ -166,9 +176,17 @@ if(BUILD_TESTING)
         src/core/protocol.cpp
         src/core/player_physics.cpp
         src/core/audio_synth.cpp
+        src/core/fbx_model.cpp
+        third_party/ufbx/ufbx.c
         src/settings.cpp
     )
-    target_include_directories(core_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_include_directories(core_tests PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/third_party/ufbx
+    )
+    target_compile_definitions(core_tests PRIVATE
+        BLOCKYARD_FBX_FIXTURES="${CMAKE_SOURCE_DIR}/tests/fixtures"
+    )
     add_test(NAME core_tests COMMAND core_tests)
     set_tests_properties(core_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()

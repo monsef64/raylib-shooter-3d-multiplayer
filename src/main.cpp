@@ -18,6 +18,7 @@
 #include <ctime>
 #include <functional>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <unordered_map>
 #include <memory>
@@ -36,8 +37,10 @@
 #include "core/vehicles.h"
 #include "core/bot_vision.h"
 #include "core/player_physics.h"
+#include "core/fbx_model.h"
 #include "core/protocol.h"
 #include "core/weapons.h"
+#include "fbx_bridge.h" // FBX viewmodel weapons (ufbx) - raylib bridge
 #include "net/transport.h"
 #include "net/transport_factory.h"
 #include "settings.h"
@@ -680,6 +683,72 @@ void main()
             if (m && m->materialCount > 0) m->materials[0].shader = shadowShader;
     }
 
+    // ---- FBX first-person viewmodels (ufbx) ----------------------------------
+    // Optional per-weapon models replacing the box viewmodels. Loaded from
+    // the save.cfg paths when set, otherwise auto-discovered in
+    // assets/models/viewmodels/<weapon>.fbx. Index order matches WeaponId.
+    const char *vmWeaponNames[4] = {"m4", "pistol", "katana", "rpg"};
+    const char *vmWeaponLabels[4] = {"M4", "Pistol", "Katana", "RPG"};
+    FbxViewmodel viewmodels[4];
+    std::vector<std::pair<std::string, int>> vmStartupLog;
+    auto VmSettingsPath = [&](int i) -> std::string {
+        switch (i) {
+        case 0: return settings.viewmodelM4;
+        case 1: return settings.viewmodelPistol;
+        case 2: return settings.viewmodelKatana;
+        default: return settings.viewmodelRpg;
+        }
+    };
+    auto VmSetSettingsPath = [&](int i, const std::string &p) {
+        switch (i) {
+        case 0: settings.viewmodelM4 = p; break;
+        case 1: settings.viewmodelPistol = p; break;
+        case 2: settings.viewmodelKatana = p; break;
+        default: settings.viewmodelRpg = p; break;
+        }
+    };
+    auto VmInfoString = [](const FbxViewmodel &vm) -> std::string {
+        return std::to_string(vm.parts.size()) + " parts, " +
+               std::to_string(vm.model.TriangleCount()) + " tris, " +
+               std::to_string(vm.model.animations.size()) + " anims";
+    };
+    {
+        auto fileExists = [](const std::string &p) {
+            std::ifstream in(p, std::ios::binary);
+            return in.good();
+        };
+        for (int i = 0; i < 4; i++) {
+            std::string cfg = VmSettingsPath(i);
+            std::string chosen;
+            bool explicitCfg = !cfg.empty();
+            if (explicitCfg) {
+                chosen = cfg;
+            } else {
+                const std::string base = std::string("assets/models/viewmodels/") + vmWeaponNames[i];
+                const std::string candidates[3] = {base + ".fbx", base + ".FBX",
+                                                   std::string("models/viewmodels/") +
+                                                       vmWeaponNames[i] + ".fbx"};
+                for (const std::string &cand : candidates)
+                    if (fileExists(cand)) { chosen = cand; break; }
+            }
+            if (chosen.empty()) continue;
+            std::string err;
+            if (LoadFbxViewmodel(viewmodels[i], chosen, err)) {
+                vmStartupLog.push_back({"FBX viewmodel " + std::string(vmWeaponLabels[i]) +
+                                            " loaded: " + chosen + " (" +
+                                            VmInfoString(viewmodels[i]) + ")",
+                                        1});
+            } else {
+                TraceLog(LOG_WARNING, "FBX viewmodel %s failed (%s): %s", vmWeaponLabels[i],
+                         chosen.c_str(), err.c_str());
+                if (explicitCfg)
+                    vmStartupLog.push_back({"FBX viewmodel " + std::string(vmWeaponLabels[i]) +
+                                                " FAILED (" + chosen + "): " + err,
+                                            3});
+            }
+        }
+    }
+
     MapId currentMapId = static_cast<MapId>(settings.mapId);
     GameMap map = BuildMap(currentMapId);
     std::mt19937 rng(static_cast<unsigned>(rand() ^ (static_cast<unsigned>(time(nullptr)))));
@@ -942,6 +1011,7 @@ void main()
         toasts.clear();
         consoleOpen = false;
         consoleLog.clear();
+        for (const auto &entry : vmStartupLog) consoleLog.push_back({entry.first, entry.second});
         consoleBuf[0] = '\0';
         consoleLen = 0;
         godMode = false;
@@ -1067,6 +1137,37 @@ void main()
         consoleLog.push_back({text, kind});
         if (consoleLog.size() > 60) consoleLog.erase(consoleLog.begin());
     };
+    for (const auto &entry : vmStartupLog) AddConsoleLine(entry.first, entry.second);
+
+    // ---- FBX viewmodel helpers ------------------------------------------------
+    auto VmLoadFor = [&](WeaponId w, const std::string &path, bool savePath) -> bool {
+        const int idx = static_cast<int>(w);
+        std::string err;
+        if (!LoadFbxViewmodel(viewmodels[idx], path, err)) {
+            AddConsoleLine("FBX viewmodel " + std::string(vmWeaponLabels[idx]) + " failed: " + err, 3);
+            return false;
+        }
+        if (savePath) {
+            VmSetSettingsPath(idx, path);
+            settings.Save();
+        }
+        AddConsoleLine("FBX viewmodel " + std::string(vmWeaponLabels[idx]) + " loaded: " + path +
+                           " (" + VmInfoString(viewmodels[idx]) + ").",
+                       1);
+        return true;
+    };
+    auto VmOnShoot = [&](WeaponId w) {
+        FbxViewmodel &vm = viewmodels[static_cast<size_t>(w)];
+        if (vm.ready) vm.player.TriggerShoot(vm.model, w == WeaponId::Katana);
+    };
+    auto VmOnReload = [&]() {
+        FbxViewmodel &vm = viewmodels[static_cast<size_t>(localWeapon)];
+        if (vm.ready) vm.player.TriggerReload(vm.model);
+    };
+    auto VmOnEquip = [&](WeaponId w) {
+        FbxViewmodel &vm = viewmodels[static_cast<size_t>(w)];
+        if (vm.ready) vm.player.TriggerEquip(vm.model);
+    };
 
     auto SetConsoleOpen = [&](bool open) {
         if (consoleOpen == open) return;
@@ -1152,6 +1253,7 @@ void main()
         if (w == localWeapon) return;
         if (w == WeaponId::Rpg && !hasRpg) return;
         localWeapon = w;
+        VmOnEquip(w);
         reloadTimer = 0.0f;
         swingTimer = 0.0f;
         if (isHost) {
@@ -1652,6 +1754,7 @@ void main()
         fireCooldown = def.fireInterval;
         recoil = std::min(1.0f, recoil + (localWeapon == WeaponId::Pistol ? 0.75f : 1.0f));
         muzzleTimer = def.hitscan ? 0.055f : 0.0f;
+        VmOnShoot(localWeapon);
         if (localWeapon == WeaponId::Katana) swingTimer = def.fireInterval;
         if (IsAudioDeviceReady()) {
             if (localWeapon == WeaponId::Pistol) sfx.Play(sfx.pistol, settings.volume, 1.0f);
@@ -1709,6 +1812,7 @@ void main()
         }
         if (def.magSize > 0 && CurAmmo() <= 0) {
             reloadTimer = def.reloadTime;
+            VmOnReload();
             if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
         }
     };
@@ -1719,6 +1823,7 @@ void main()
         fireCooldown = WeaponDefOf(WeaponId::Rpg).fireInterval;
         recoil = 1.3f;
         muzzleTimer = 0.09f;
+        VmOnShoot(localWeapon);
         if (IsAudioDeviceReady()) sfx.Play(sfx.rocket, settings.volume, 1.0f);
         recentOwnShots[shotSeq] = now;
         Vec3 eye = localBody.Eye();
@@ -2537,6 +2642,35 @@ void main()
             if (arg == "off" || arg == "0" || arg == "false" || arg == "disable") return false;
             return !cur;
         };
+        // Weapon token for the viewmodel commands ("m4", "pistol", ...); -1 = bad.
+        auto parseVmWeapon = [&](const std::string &tok) -> int {
+            std::string t = tok;
+            for (char &ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            for (int i = 0; i < 4; i++)
+                if (t == vmWeaponNames[i]) return i;
+            return -1;
+        };
+        auto parseFloats = [&](const std::string &s, float *out, int max) -> int {
+            const char *p = s.c_str();
+            int n = 0;
+            while (*p && n < max) {
+                char *end = nullptr;
+                float v = std::strtof(p, &end);
+                if (end == p) break;
+                out[n++] = v;
+                p = end;
+            }
+            return n;
+        };
+        auto vmTuneLine = [&]() {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "vm tune: offset (%.2f %.2f %.2f) yaw %.1f pitch %.1f roll %.1f scale %.2f",
+                          settings.vmOffsetX, settings.vmOffsetY, settings.vmOffsetZ,
+                          settings.vmYawDeg, settings.vmPitchDeg, settings.vmRollDeg,
+                          settings.vmScale);
+            AddConsoleLine(buf, 1);
+        };
         auto hostOnly = [&]() {
             AddConsoleLine("'" + cmd + "' requires host/offline (you are a client).", 3);
         };
@@ -2554,6 +2688,11 @@ void main()
             AddConsoleLine("  spawnvehicle      spawn a car behind you (host/offline)");
             AddConsoleLine("  showfps [on|off]  toggle the FPS overlay");
             AddConsoleLine("  vsync [on|off]    vertical sync (restart to apply)");
+            AddConsoleLine("  viewmodel         FBX viewmodel status (ufbx)");
+            AddConsoleLine("  loadviewmodel <m4|pistol|katana|rpg> <path.fbx>");
+            AddConsoleLine("  unloadviewmodel <weapon|all>  back to box viewmodel");
+            AddConsoleLine("  vm_anim / vm_play <name>      list / play FBX animations");
+            AddConsoleLine("  vm_offset/vm_rotate/vm_scale/vm_reset  tune FBX placement");
           AddConsoleLine("  botskill <level>  novice|average|veteran|elite (host)");
             AddConsoleLine("  map / version / echo <text> / clear");
         } else if (cmd == "clear") {
@@ -2720,6 +2859,146 @@ void main()
             settings.Save();
             AddConsoleLine(std::string("VSync ") + (settings.vsync ? "on" : "off") +
                                " saved - restart the game to apply.", 1);
+        } else if (cmd == "viewmodel" || cmd == "viewmodels") {
+            bool any = false;
+            for (int i = 0; i < 4; i++) {
+                FbxViewmodel &vm = viewmodels[i];
+                if (vm.ready) {
+                    any = true;
+                    std::string line = std::string(vmWeaponLabels[i]) + ": " + vm.path + " (" +
+                                       VmInfoString(vm) + ", " + vm.player.StateName();
+                    if (vm.player.anim >= 0 &&
+                        vm.player.anim < static_cast<int>(vm.model.animations.size()))
+                        line += ", '" + vm.model.animations[static_cast<size_t>(vm.player.anim)].name + "'";
+                    line += ")";
+                    AddConsoleLine(line, 1);
+                } else {
+                    AddConsoleLine(std::string(vmWeaponLabels[i]) + ": box viewmodel (no FBX)", 0);
+                }
+            }
+            if (!any)
+                AddConsoleLine("Drop .fbx files in assets/models/viewmodels/ or use: loadviewmodel <weapon> <path.fbx>", 2);
+            vmTuneLine();
+        } else if (cmd == "loadviewmodel") {
+            size_t sp2 = arg.find(' ');
+            int wi = sp2 == std::string::npos ? -1 : parseVmWeapon(arg.substr(0, sp2));
+            if (wi < 0 || sp2 + 1 >= arg.size()) {
+                AddConsoleLine("Usage: loadviewmodel <m4|pistol|katana|rpg> <path.fbx>", 2);
+            } else {
+                std::string p = arg.substr(sp2 + 1);
+                size_t b = p.find_first_not_of(" \t");
+                if (b != std::string::npos) p = p.substr(b);
+                VmLoadFor(static_cast<WeaponId>(wi), p, true);
+            }
+        } else if (cmd == "unloadviewmodel") {
+            if (arg == "all") {
+                for (int i = 0; i < 4; i++) {
+                    UnloadFbxViewmodel(viewmodels[i]);
+                    VmSetSettingsPath(i, "");
+                }
+                settings.Save();
+                AddConsoleLine("All FBX viewmodels unloaded (built-in boxes restored).", 1);
+            } else {
+                int wi = parseVmWeapon(arg);
+                if (wi < 0) {
+                    AddConsoleLine("Usage: unloadviewmodel <m4|pistol|katana|rpg|all>", 2);
+                } else {
+                    UnloadFbxViewmodel(viewmodels[wi]);
+                    VmSetSettingsPath(wi, "");
+                    settings.Save();
+                    AddConsoleLine(std::string("FBX viewmodel ") + vmWeaponLabels[wi] +
+                                       " unloaded (built-in box restored; restart does not reload it).",
+                                   1);
+                }
+            }
+        } else if (cmd == "vm_anim") {
+            FbxViewmodel &vm = viewmodels[static_cast<size_t>(localWeapon)];
+            if (!vm.ready) {
+                AddConsoleLine(std::string("No FBX loaded for ") + vmWeaponLabels[static_cast<int>(localWeapon)] +
+                                   ". Use loadviewmodel first.",
+                               2);
+            } else if (vm.model.animations.empty()) {
+                AddConsoleLine("That model has no animation stacks (bind pose only).", 2);
+            } else {
+                AddConsoleLine(std::string("Animations for ") + vmWeaponLabels[static_cast<int>(localWeapon)] + ":");
+                for (size_t i = 0; i < vm.model.animations.size(); i++) {
+                    const FbxAnimation &a = vm.model.animations[i];
+                    FbxAnimKind kind = ClassifyFbxAnim(a.name);
+                    const char *kindName = kind == FbxAnimKind::Idle    ? "idle"
+                                           : kind == FbxAnimKind::Shoot   ? "shoot"
+                                           : kind == FbxAnimKind::Reload  ? "reload"
+                                           : kind == FbxAnimKind::Equip   ? "equip"
+                                           : kind == FbxAnimKind::Swing   ? "swing"
+                                           : kind == FbxAnimKind::Inspect ? "inspect"
+                                                                          : "-";
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "  [%d] %s (%s, %.2fs)", static_cast<int>(i),
+                                  a.name.c_str(), kindName,
+                                  static_cast<float>(a.timeEnd - a.timeBegin));
+                    AddConsoleLine(buf, 0);
+                }
+            }
+        } else if (cmd == "vm_play") {
+            FbxViewmodel &vm = viewmodels[static_cast<size_t>(localWeapon)];
+            if (!vm.ready) {
+                AddConsoleLine("No FBX loaded for the current weapon. Use loadviewmodel first.", 2);
+            } else if (arg.empty()) {
+                AddConsoleLine("Usage: vm_play <substring of animation name>", 2);
+            } else {
+                std::string needle = arg;
+                for (char &ch : needle) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                int found = -1;
+                for (size_t i = 0; i < vm.model.animations.size(); i++) {
+                    std::string nm = vm.model.animations[i].name;
+                    for (char &ch : nm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (nm.find(needle) != std::string::npos) { found = static_cast<int>(i); break; }
+                }
+                if (found < 0) {
+                    AddConsoleLine("No animation matching '" + arg + "'. Try vm_anim.", 3);
+                } else {
+                    vm.player.PlayOnce(vm.model, found);
+                    AddConsoleLine("Playing '" + vm.model.animations[static_cast<size_t>(found)].name +
+                                       "' once (then back to idle).",
+                                   1);
+                }
+            }
+        } else if (cmd == "vm_offset") {
+            float v[3] = {0, 0, 0};
+            int n = parseFloats(arg, v, 3);
+            if (n == 3) {
+                auto cl = [](float x) { return std::max(-2.0f, std::min(2.0f, x)); };
+                settings.vmOffsetX = cl(v[0]);
+                settings.vmOffsetY = cl(v[1]);
+                settings.vmOffsetZ = cl(v[2]);
+                settings.Save();
+            }
+            vmTuneLine();
+        } else if (cmd == "vm_rotate") {
+            float v[3] = {0, 0, 0};
+            int n = parseFloats(arg, v, 3);
+            if (n == 3) {
+                auto cl = [](float x) { return std::max(-360.0f, std::min(360.0f, x)); };
+                settings.vmYawDeg = cl(v[0]);
+                settings.vmPitchDeg = cl(v[1]);
+                settings.vmRollDeg = cl(v[2]);
+                settings.Save();
+            }
+            vmTuneLine();
+        } else if (cmd == "vm_scale") {
+            float v[1] = {0};
+            int n = parseFloats(arg, v, 1);
+            if (n == 1 && v[0] > 0.0f) {
+                settings.vmScale = std::max(0.01f, std::min(10.0f, v[0]));
+                settings.Save();
+            }
+            vmTuneLine();
+        } else if (cmd == "vm_reset") {
+            settings.vmOffsetX = settings.vmOffsetY = settings.vmOffsetZ = 0.0f;
+            settings.vmYawDeg = settings.vmPitchDeg = settings.vmRollDeg = 0.0f;
+            settings.vmScale = 1.0f;
+            settings.Save();
+            AddConsoleLine("Viewmodel tune reset.", 1);
+            vmTuneLine();
         } else if (cmd == "map") {
             AddConsoleLine(std::string("Map: ") + map.name + " (" +
                                std::to_string(static_cast<int>(map.halfSize * 2.0f)) + "x" +
@@ -3427,6 +3706,7 @@ void main()
                     CurAmmo() < def.magSize && localAlive && !chatting && !consoleOpen) {
                     touch.reloadQueued = false;
                     reloadTimer = def.reloadTime;
+                    VmOnReload();
                     if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
                 }
                 touch.reloadQueued = false;
@@ -3456,6 +3736,7 @@ void main()
                         fireCooldown = 0.3f;
                         if (IsAudioDeviceReady()) sfx.Play(sfx.empty, settings.volume, 1.0f);
                         reloadTimer = def.reloadTime;
+                        VmOnReload();
                         if (IsAudioDeviceReady()) sfx.Play(sfx.reload, settings.volume, 1.0f);
                     }
                 }
@@ -4094,7 +4375,38 @@ void main()
             float pitch = localBody.pitch + recoil * 0.03f + recoilPitchOff * 0.7f + gunKick * 0.012f;
             Color gunCol{42, 44, 50, 255};
             Color accent{96, 100, 110, 255};
-            if (localWeapon == WeaponId::Katana) {
+            // FBX viewmodel (ufbx) when one is loaded for this weapon; the
+            // box branches below remain the fallback. The muzzle-flash
+            // block after the chain is shared by both paths.
+            FbxViewmodel &vm = viewmodels[static_cast<size_t>(localWeapon)];
+            bool usedFbx = false;
+            if (vm.ready) {
+                usedFbx = true;
+                float extraYaw = 0.0f, extraPitch = 0.0f, extraRoll = 0.0f;
+                if (localWeapon == WeaponId::Katana && vm.player.swingAnim < 0 && swingTimer > 0.0f) {
+                    // No swing animation in the pack: swing procedurally.
+                    float swing = 1.0f - swingTimer / WeaponDefOf(WeaponId::Katana).fireInterval;
+                    float chop = std::sin(swing * 3.14159f);
+                    extraYaw = -chop * 0.7f;
+                    extraPitch = -chop * 0.4f;
+                    extraRoll = chop * 0.9f;
+                }
+                Vec3 origin = gunBase + camRight * settings.vmOffsetX +
+                              camUp * settings.vmOffsetY + camFwd * settings.vmOffsetZ;
+                FbxViewmodelTune tune;
+                tune.yawDeg = settings.vmYawDeg;
+                tune.pitchDeg = settings.vmPitchDeg;
+                tune.rollDeg = settings.vmRollDeg;
+                tune.scale = settings.vmScale;
+                Matrix placement = FbxViewmodelPlacement(ToRay(origin), ToRay(camRight),
+                                                         ToRay(camUp), ToRay(-camFwd), tune,
+                                                         extraYaw, extraPitch, extraRoll);
+                vm.UpdatePose(state == AppState::InGame ? dt : 0.0f);
+                vm.Draw(placement);
+            }
+            if (usedFbx) {
+                // FBX model drawn above; boxes skipped.
+            } else if (localWeapon == WeaponId::Katana) {
                 float swing = swingTimer > 0.0f
                                   ? 1.0f - swingTimer / WeaponDefOf(WeaponId::Katana).fireInterval
                                   : 0.0f;
@@ -4764,6 +5076,7 @@ void main()
         UnloadShader(shadowShader);
     }
     UnloadRealisticAssets(gfx);
+    for (FbxViewmodel &vm : viewmodels) UnloadFbxViewmodel(vm);
     CloseAudioDevice();
     CloseWindow();
     return 0;

@@ -1,0 +1,6 @@
+ufbx vendored from https://github.com/ufbx/ufbx at commit
+29903ab594e6c569e41ec1bf683aff23a5356116 (header version 0.25.0).
+Files: ufbx.h, ufbx.c, LICENSE (MIT / public domain, choose either).
+To update: copy fresh ufbx.h/ufbx.c/LICENSE from upstream and bump the
+commit hash above. ufbx is compiled with default settings (ufbx_real =
+double) for both ufbx.c and every TU that includes ufbx.h.
