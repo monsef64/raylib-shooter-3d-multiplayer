@@ -120,13 +120,14 @@ std::vector<uint8_t> MakeTracer(uint32_t shooterId, uint32_t seq, const rc::Vec3
     return w.data;
 }
 std::vector<uint8_t> MakeDamage(uint32_t victimId, uint32_t attackerId, uint32_t damage,
-                                uint32_t victimHealth, uint32_t seq) {
+                                uint32_t victimHealth, uint32_t seq, uint8_t flags) {
     Writer w = Begin(Pkt::Damage);
     w.U32(victimId);
     w.U32(attackerId);
     w.U32(damage);
     w.U32(victimHealth);
     w.U32(seq);
+    w.U8(flags); // trailing byte: older peers just ignore it
     return w.data;
 }
 std::vector<uint8_t> MakeDeath(uint32_t victimId, uint32_t killerId, uint32_t victimDeaths,
@@ -333,6 +334,7 @@ bool ParseDamage(const std::vector<uint8_t> &data, DamageMsg &out) {
     out.damage = r.U32();
     out.victimHealth = r.U32();
     out.seq = r.U32();
+    if (!r.AtEnd()) out.flags = r.U8();
     return r.ok;
 }
 bool ParseDeath(const std::vector<uint8_t> &data, DeathMsg &out) {

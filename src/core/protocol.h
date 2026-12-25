@@ -54,12 +54,14 @@ inline constexpr uint8_t kStateAlive = 1 << 2;
 inline constexpr uint8_t kStateLeanL = 1 << 3;
 inline constexpr uint8_t kStateLeanR = 1 << 4;
 inline constexpr uint8_t kStateSwimming = 1 << 5;
+inline constexpr uint8_t kStateDodge = 1 << 6; // mid dodge-roll (pose + whoosh)
 
 // Input packet button bits.
 inline constexpr uint8_t kInJump = 1 << 0;
 inline constexpr uint8_t kInCrouch = 1 << 1;
 inline constexpr uint8_t kInSprint = 1 << 2;
 inline constexpr uint8_t kInBrake = 1 << 3;
+inline constexpr uint8_t kInDodge = 1 << 4; // dodge triggered this step (C while sprinting)
 
 // ---- Binary writer / reader ------------------------------------------------
 struct Writer {
@@ -98,7 +100,7 @@ std::vector<uint8_t> MakeShot(uint32_t shooterId, uint32_t seq, const rc::Vec3 &
 std::vector<uint8_t> MakeTracer(uint32_t shooterId, uint32_t seq, const rc::Vec3 &from,
                                 const rc::Vec3 &to, bool hitPlayer);
 std::vector<uint8_t> MakeDamage(uint32_t victimId, uint32_t attackerId, uint32_t damage,
-                                uint32_t victimHealth, uint32_t seq);
+                                uint32_t victimHealth, uint32_t seq, uint8_t flags = 0);
 std::vector<uint8_t> MakeDeath(uint32_t victimId, uint32_t killerId, uint32_t victimDeaths,
                                uint32_t killerKills, uint8_t weapon = 255);
 std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health,
@@ -149,7 +151,10 @@ struct VehicleActionMsg { uint8_t action = 0, vehicleId = 0; };
 struct HealthPickupMsg { uint8_t action = 0; uint32_t id = 0; rc::Vec3 pos; };
 struct ShotMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 origin, dir; uint8_t weapon = 0; };
 struct TracerMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 from, to; bool hitPlayer = false; };
-struct DamageMsg { uint32_t victimId = 0, attackerId = 0, damage = 0, victimHealth = 0, seq = 0; };
+struct DamageMsg {
+    uint32_t victimId = 0, attackerId = 0, damage = 0, victimHealth = 0, seq = 0;
+    uint8_t flags = 0; // bit0: headshot
+};
 struct DeathMsg {
     uint32_t victimId = 0, killerId = 0, victimDeaths = 0, killerKills = 0;
     uint8_t weapon = 255; // WeaponId of the killing blow, 255 = world/none

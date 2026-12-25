@@ -183,6 +183,47 @@ PcmSfx GenerateFootstep(bool leftFoot) {
     return sfx;
 }
 
+PcmSfx GenerateHeadshot() {
+    // Metallic helmet "dink": two decaying sine pings + a noise tick.
+    PcmSfx sfx = MakeSilent(0.16f);
+    Rng rng(0xBEEFu);
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float ping = std::sin(t * 2.0f * 3.14159265f * 2350.0f) * std::exp(-t * 38.0f);
+        float ping2 = std::sin(t * 2.0f * 3.14159265f * 4100.0f) * std::exp(-t * 90.0f) * 0.6f;
+        float tick = rng.White() * std::exp(-t * 140.0f) * 0.5f;
+        float knock = std::sin(t * 2.0f * 3.14159265f * 340.0f) * std::exp(-t * 55.0f) * 0.45f;
+        sfx.samples[i] = ping + ping2 + tick + knock;
+    }
+    Normalize(sfx, 0.85f);
+    FadeOut(sfx, 0.02f);
+    return sfx;
+}
+
+PcmSfx GenerateDodgeWhoosh() {
+    // Airy dodge sweep: low-passed noise swelling up then down, with a
+    // soft descending sine underlayer (body moving through air).
+    PcmSfx sfx = MakeSilent(0.30f);
+    Rng rng(0xD0D6u);
+    float lp = 0.0f;
+    float phase = 0.0f;
+    for (size_t i = 0; i < sfx.samples.size(); i++) {
+        float t = static_cast<float>(i) / kSr;
+        float ph = t / 0.30f;
+        float w = rng.White();
+        float alpha = 0.05f + 0.38f * std::sin(3.14159265f * std::min(1.0f, ph));
+        lp += alpha * (w - lp);
+        float freq = 320.0f - 190.0f * ph;
+        phase += freq * 2.0f * 3.14159265f / kSr;
+        float body = std::sin(phase) * 0.18f;
+        float env = std::pow(std::sin(3.14159265f * std::min(1.0f, ph)), 1.5f);
+        sfx.samples[i] = (lp * 1.6f + body) * env;
+    }
+    Normalize(sfx, 0.8f);
+    FadeOut(sfx, 0.03f);
+    return sfx;
+}
+
 PcmSfx GenerateHitTick() {
     PcmSfx sfx = MakeSilent(0.07f);
     for (size_t i = 0; i < sfx.samples.size(); i++) {

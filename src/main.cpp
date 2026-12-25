@@ -326,6 +326,8 @@ struct SfxBank {
     Sound grenadeThrow{};
     Sound explosion{};
     Sound pickup{};
+    Sound headshot{};
+    Sound dodge{};
     bool ready = false;
 
     void Play(Sound s, float volume, float pitch) {
@@ -412,6 +414,8 @@ SfxBank LoadSfxBank(Settings &settings) {
     bank.grenadeThrow = loadOrSynth("assets/sfx/throw.wav", GenerateGrenadeThrow());
     bank.explosion = loadOrSynth("assets/sfx/explosion.wav", GenerateExplosionBoom());
     bank.pickup = loadOrSynth("assets/sfx/pickup.wav", GeneratePickupChime());
+    bank.headshot = loadOrSynth("assets/sfx/headshot.wav", GenerateHeadshot());
+    bank.dodge = loadOrSynth("assets/sfx/dodge.wav", GenerateDodgeWhoosh());
     bank.ready = IsAudioDeviceReady();
     (void)settings;
     return bank;
@@ -444,6 +448,7 @@ struct PlayerEnt {
     bool god = false;              // console cheat: host ignores damage to this ent
     float leanVal = 0.0f;          // rendered lean (-1..1), smoothed (remote players)
     float crouchAmt = 0.0f;        // smoothed crouch (0..1) for the generated character pose
+    float dodgeT = 0.0f;           // remaining dodge-roll time (remote pose)
     int8_t netLean = 0;            // last lean received from network/host sim
     // Footstep audio (per-ent stride accumulator, driven by rendered movement)
     Vec3 stepAnchor{};
@@ -937,6 +942,7 @@ void main()
     float reloadTimer = 0.0f;
     float reloadDuration = 0.0f; // effective reload length (anim-driven when FBX)
     float drawTimer = 0.0f;      // weapon-draw (equip anim) gate after a switch
+    float prevDodgeT = 0.0f;     // local dodge edge detector (whoosh SFX)
     auto CurDef = [&]() -> const WeaponDef & { return WeaponDefOf(localWeapon); };
     auto CurAmmo = [&]() -> int & { return weaponAmmo[static_cast<size_t>(localWeapon)]; };
     auto ResetLocalWeapons = [&]() {
@@ -997,7 +1003,13 @@ void main()
         WeaponId weapon = WeaponId::M4;
         Color team{255, 255, 255, 255};
         double bornAt = 0.0;
-        float fallSign = 1.0f;      // +1 fall backward, -1 faceplant
+        float fallSign = 1.0f;      // rotation sign for the fall
+        int fallAxisKind = 0;       // 0 backward, 1 faceplant, 2 right, 3 left
+        float fallDur = 0.45f;      // seconds to topple over
+        float fallMax = 1.45f;      // final fall angle (rad)
+        float slideDist = 0.0f;     // ground slide after landing (m)
+        bool dropped = false;       // weapon dropped beside the body
+        bool landed = false;        // impact dust already spawned
         float seedA = 0.0f, seedB = 0.0f; // per-corpse limb splay variation
         uint32_t id = 0;
     };
@@ -1460,6 +1472,7 @@ void main()
         Vec3 endPoint;
         uint32_t victimId = 0;
         bool hitPlayer = false;
+        bool headshot = false;
     };
     // Iterate only "relevant" ents: real players + awake bots. Sleeping far
     // bots are beyond every weapon/render/broadcast range (sleep radius
@@ -1480,7 +1493,7 @@ void main()
     };
 
     std::function<ShotResult(uint32_t, const Vec3 &, const Vec3 &, uint32_t, WeaponId)> hostValidateShot;
-    std::function<void(PlayerEnt *, uint32_t, uint32_t, uint32_t, uint8_t)> applyDamageHost;
+    std::function<void(PlayerEnt *, uint32_t, uint32_t, uint32_t, uint8_t, uint8_t)> applyDamageHost;
     std::function<void(uint32_t, const Vec3 &)> hostRespawnEnt;
 
     auto BroadcastHealthSync = [&](const PlayerEnt &e) {
@@ -1540,7 +1553,13 @@ void main()
         c.id = e.id;
         uint32_t h = e.id * 2654435761u + e.deaths * 40503u +
                      static_cast<uint32_t>(now * 1000.0) % 100000u;
-        c.fallSign = (h % 3u == 0u) ? -1.0f : 1.0f;
+        const uint32_t pick = h % 10u;
+        c.fallAxisKind = pick < 5 ? 0 : (pick < 8 ? 1 : (pick == 8 ? 2 : 3));
+        c.fallSign = (c.fallAxisKind == 1 || c.fallAxisKind == 3) ? -1.0f : 1.0f;
+        c.fallDur = 0.34f + std::fmod(static_cast<float>(h) * 0.000000317f, 1.0f) * 0.32f;
+        c.fallMax = 1.32f + std::fmod(static_cast<float>(h) * 0.000000529f, 1.0f) * 0.38f;
+        c.slideDist = std::fmod(static_cast<float>(h) * 0.000000711f, 1.0f) * 0.35f;
+        c.dropped = (h % 5u) < 2u;
         c.seedA = std::fmod(static_cast<float>(h) * 0.000000618f, 1.0f);
         c.seedB = std::fmod(static_cast<float>(h) * 0.0000007548f, 1.0f);
         corpses.push_back(c);
@@ -1557,6 +1576,23 @@ void main()
         Vec3 pos = dropPos;
         RayHit gh = RaycastMap(map, dropPos + Vec3{0, 5.0f, 0}, Vec3{0, -1, 0}, 60.0f);
         if (gh.hit) pos.y = gh.point.y;
+        // Nudge clear of armor vests / existing kits if it landed on one.
+        for (int tries = 0; tries < 3; tries++) {
+            bool clash = false;
+            for (const ArmorPickupItem &ap : armorPickups) {
+                if (!ap.active) continue;
+                float dx = pos.x - ap.pos.x, dz = pos.z - ap.pos.z;
+                if (dx * dx + dz * dz < 1.2f * 1.2f) clash = true;
+            }
+            for (const HealthPickupItem &o : healthPickups) {
+                float dx = pos.x - o.pos.x, dz = pos.z - o.pos.z;
+                if (dx * dx + dz * dz < 1.0f) clash = true;
+            }
+            if (!clash) break;
+            pos.x += 1.4f;
+            RayHit rg = RaycastMap(map, pos + Vec3{0, 5.0f, 0}, Vec3{0, -1, 0}, 60.0f);
+            if (rg.hit) pos.y = rg.point.y;
+        }
         if (static_cast<int>(healthPickups.size()) >= kMaxHealthPacks) {
             BroadcastHealthTaken(healthPickups.front().id);
             healthPickups.erase(healthPickups.begin());
@@ -1568,7 +1604,7 @@ void main()
     };
 
     applyDamageHost = [&](PlayerEnt *victim, uint32_t attackerId, uint32_t damage, uint32_t seq,
-                          uint8_t srcWeapon) {
+                          uint8_t srcWeapon, uint8_t dmgFlags) {
         if (!victim || !victim->alive) return;
         if (victim->god) return; // console god cheat
         // Armor vest absorbs most of the blow while it lasts.
@@ -1586,7 +1622,8 @@ void main()
         victim->health = healthDmg >= victim->health ? 0 : victim->health - healthDmg;
         victim->hitFlash = 0.18f;
         if (!offline) {
-            transport->Broadcast(MakeDamage(victim->id, attackerId, healthDmg, victim->health, seq));
+            transport->Broadcast(MakeDamage(victim->id, attackerId, healthDmg, victim->health, seq,
+                                            dmgFlags));
         }
         bool died = victim->health == 0;
         if (died) {
@@ -1620,11 +1657,11 @@ void main()
         // Host-local feedback for the host player.
         if (attackerId == localId && victim->id != localId) {
             hitmarkTimer = 0.28f;
-            if (died) {
-                killmarkTimer = 0.6f;
-                if (IsAudioDeviceReady()) sfx.Play(sfx.kill, settings.volume, 1.0f);
-            } else if (IsAudioDeviceReady()) {
-                sfx.Play(sfx.hit, settings.volume, 1.0f);
+            if (died) killmarkTimer = 0.6f;
+            if (IsAudioDeviceReady()) {
+                if (dmgFlags & 1) sfx.Play(sfx.headshot, settings.volume, 1.0f);
+                if (died) sfx.Play(sfx.kill, settings.volume, 1.0f);
+                else if (!(dmgFlags & 1)) sfx.Play(sfx.hit, settings.volume, 1.0f);
             }
         }
         if (victim->id == localId && attackerId != localId) {
@@ -1678,6 +1715,7 @@ void main()
         result.endPoint = endPoint;
         result.victimId = victim ? victim->id : 0;
         result.hitPlayer = victim != nullptr;
+        result.headshot = headshot;
 
         if (!offline && def.hitscan) {
             Vec3 from = origin + dir * 0.7f;
@@ -1693,7 +1731,8 @@ void main()
         if (victim) {
             uint32_t dmg = headshot ? def.headshotDamage : def.damage;
             if (dmg > 0)
-                applyDamageHost(victim, shooterId, dmg, seq, static_cast<uint8_t>(weaponIn));
+                applyDamageHost(victim, shooterId, dmg, seq, static_cast<uint8_t>(weaponIn),
+                                result.headshot ? 1 : 0);
         }
         return result;
     };
@@ -1748,7 +1787,7 @@ void main()
             victim.body.vel += kb;
             if (victim.id == localId) localBody.vel += kb;
             uint32_t dmg = static_cast<uint32_t>(std::max(1.0f, dmgF));
-            applyDamageHost(&victim, ownerId, dmg, 0, static_cast<uint8_t>(WeaponId::Grenade));
+            applyDamageHost(&victim, ownerId, dmg, 0, static_cast<uint8_t>(WeaponId::Grenade), 0);
             return true;
         });
     };
@@ -1861,7 +1900,20 @@ void main()
             float x = std::uniform_real_distribution<float>(-H * 0.85f, H * 0.85f)(rng);
             float z = std::uniform_real_distribution<float>(-H * 0.85f, H * 0.85f)(rng);
             RayHit gh = RaycastMap(map, {x, 80.0f, z}, {0, -1, 0}, 160.0f);
-            if (gh.hit && gh.point.y > 0.2f) return gh.point;
+            if (gh.hit && gh.point.y > 0.2f) {
+                // Never spawn on top of another item: find a clear spot.
+                const Vec3 p = gh.point;
+                auto farEnough = [&](const Vec3 &q, float d) {
+                    float dx = p.x - q.x, dz = p.z - q.z;
+                    return dx * dx + dz * dz >= d * d;
+                };
+                bool clear = farEnough(kSniperPickupPos, 2.5f);
+                for (const ArmorPickupItem &o : armorPickups)
+                    if (o.active && !farEnough(o.pos, 2.2f)) clear = false;
+                for (const HealthPickupItem &o : healthPickups)
+                    if (!farEnough(o.pos, 1.8f)) clear = false;
+                if (clear) return p;
+            }
         }
         return Vec3{0.0f, 1.5f, 0.0f};
     };
@@ -2523,6 +2575,14 @@ void main()
             e->body.grounded = (st.flags & kStateGrounded) != 0;
             e->body.crouch = (st.flags & kStateCrouch) != 0;
             e->body.swimming = (st.flags & kStateSwimming) != 0;
+            if ((st.flags & kStateDodge) && e->dodgeT <= 0.0f) {
+                e->dodgeT = kDodgeDuration;
+                if (e->id != localId && IsAudioDeviceReady()) {
+                    float dd = Length(e->renderPos - localBody.pos);
+                    if (dd < 30.0f)
+                        sfx.Play(sfx.dodge, settings.volume * ClampF(9.0f / (9.0f + dd), 0.05f, 1.0f), 1.0f);
+                }
+            }
             e->netLean = (st.flags & kStateLeanL) ? -100 : ((st.flags & kStateLeanR) ? 100 : 0);
             e->alive = (st.flags & kStateAlive) != 0;
             e->lastSeen = now;
@@ -2569,7 +2629,8 @@ void main()
             }
             if (dmg.attackerId == localId && dmg.victimId != localId) {
                 hitmarkTimer = 0.28f;
-                if (IsAudioDeviceReady()) sfx.Play(sfx.hit, settings.volume, 1.0f);
+                if (IsAudioDeviceReady())
+                    sfx.Play((dmg.flags & 1) ? sfx.headshot : sfx.hit, settings.volume, 1.0f);
             }
             break;
         }
@@ -2827,6 +2888,7 @@ void main()
                 mi.jump = (cur.buttons & kInJump) != 0;
                 mi.crouch = (cur.buttons & kInCrouch) != 0;
                 mi.speedMul = (cur.buttons & kInSprint) ? kSprintMul : 1.0f;
+                mi.dodge = (cur.buttons & kInDodge) != 0;
                 StepBody(e->body, mi, kPredStep, map);
             }
         }
@@ -2839,6 +2901,7 @@ void main()
         if (rec.in.jump) buttons |= kInJump;
         if (rec.in.crouch) buttons |= kInCrouch;
         if (rec.in.speedMul > 1.05f) buttons |= kInSprint;
+        if (rec.in.dodge) buttons |= kInDodge;
         if (rec.vehBrake) buttons |= kInBrake;
         transport->SendToHost(MakeInput(rec.seq, rec.yaw, rec.pitch, rec.in.wishDir.x,
                                         rec.in.wishDir.z, buttons, rec.lean, rec.vehThr,
@@ -3213,7 +3276,7 @@ void main()
             else if (PlayerEnt *me = LocalEnt()) {
                 if (me->god) AddConsoleLine("God mode blocks suicide - turn god off first.", 2);
                 else {
-                    applyDamageHost(me, localId, 100000, 0, 255);
+                    applyDamageHost(me, localId, 100000, 0, 255, 0);
                     AddConsoleLine("RIP.", 2);
                 }
             } else AddConsoleLine("No local player yet.", 3);
@@ -3854,6 +3917,7 @@ void main()
                         if (e.body.crouch) flags |= kStateCrouch;
                         if (e.alive) flags |= kStateAlive;
                         if (e.body.swimming) flags |= kStateSwimming;
+                        if (e.body.dodgeT > 0.0f) flags |= kStateDodge;
                         if (e.netLean < -25) flags |= kStateLeanL;
                         else if (e.netLean > 25) flags |= kStateLeanR;
                         transport->SendToPeer(pr.first, MakePlayerState(e.id, e.body.pos, e.body.vel,
@@ -3982,8 +4046,7 @@ void main()
             {
                 bool wantAds = IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && IsCursorHidden() &&
                                !consoleOpen && localAlive && drivingVehicle < 0 &&
-                               (localWeapon == WeaponId::M4 || localWeapon == WeaponId::Pistol ||
-                                localWeapon == WeaponId::Sniper);
+                               localWeapon == WeaponId::Sniper; // only the sniper aims
                 float adsTarget = wantAds ? 1.0f : 0.0f;
                 adsAmount += (adsTarget - adsAmount) * (1.0f - std::exp(-11.0f * dt));
                 if (adsAmount < 0.001f) adsAmount = 0.0f;
@@ -4163,6 +4226,7 @@ void main()
                 input.jump = settings.jumpKey > 0 &&
                              (IsKeyPressed(settings.jumpKey) || IsKeyDown(settings.jumpKey));
                 input.crouch = settings.crouchKey > 0 && IsKeyDown(settings.crouchKey);
+                input.dodge = drivingVehicle < 0 && IsKeyPressed(KEY_C);
             }
             if (touchMode && localAlive && !chatting && !consoleOpen && !vmTunerOpen) {
                 if (touch.jump) input.jump = true;
@@ -4430,6 +4494,12 @@ void main()
         particles.erase(std::remove_if(particles.begin(), particles.end(),
                                        [](const Particle &p) { return p.life <= 0.0f; }),
                         particles.end());
+        for (Corpse &c : corpses) {
+            if (!c.landed && now - c.bornAt >= c.fallDur) {
+                c.landed = true;
+                SpawnParticles(c.pos + Vec3{0, 0.18f, 0}, Color{195, 185, 165, 255}, 16, 2.4f, 0.4f);
+            }
+        }
         corpses.erase(std::remove_if(corpses.begin(), corpses.end(),
                                      [&](const Corpse &c) { return now - c.bornAt > 10.0; }),
                       corpses.end());
@@ -4493,6 +4563,7 @@ void main()
                          (1.0f - std::exp(-8.0f * dt));
             e.crouchAmt += ((e.body.crouch ? 1.0f : 0.0f) - e.crouchAmt) *
                            (1.0f - std::exp(-10.0f * dt));
+            e.dodgeT = std::max(0.0f, e.dodgeT - dt);
             // Other players'/bots' footsteps: deliberately quiet and short-range
             // so the soundscape stays undisturbed (own steps are much clearer).
             if (state == AppState::InGame && !paused && e.alive && (isHost || e.posKnown)) {
@@ -4596,15 +4667,26 @@ void main()
             if (hSpeedC < 0.4f && localBody.grounded && !localBody.swimming)
                 camPos.y += std::sin(static_cast<float>(GetTime()) * 1.3f) * 0.0035f;
             Vec3 rightNow = RightFromYaw(localBody.yaw);
+            // Dodge-roll camera kick: roll toward the dodge side + whoosh.
+            float dodgeProg = localBody.dodgeT > 0.0f
+                                  ? ClampF(1.0f - localBody.dodgeT / kDodgeDuration, 0.0f, 1.0f)
+                                  : 0.0f;
+            float dodgeFx = std::sin(dodgeProg * 3.14159265f);
+            float dodgeLat = dodgeProg > 0.0f ? Dot(localBody.dodgeDir, rightNow) : 0.0f;
+            if (localBody.dodgeT > 0.0f && prevDodgeT <= 0.0f && IsAudioDeviceReady())
+                sfx.Play(sfx.dodge, settings.volume, 1.0f);
+            prevDodgeT = localBody.dodgeT;
             camPos += rightNow * (leanVal * 0.42f);
             camFwd = ForwardFromYawPitch(localBody.yaw + recoilYawOff,
                                          localBody.pitch + recoilPitchOff);
-            camRoll = leanVal * 0.15f + std::sin(localBody.walkPhase) * 0.011f * bobF;
+            camRoll = leanVal * 0.15f + std::sin(localBody.walkPhase) * 0.011f * bobF -
+                      dodgeFx * 0.28f * dodgeLat;
             cam.position = ToRay(camPos);
             cam.target = ToRay(camPos + camFwd);
             cam.up = ToRay(Normalize(Vec3{0, 1, 0} * std::cos(camRoll) -
                                      rightNow * std::sin(camRoll)));
-            cam.fovy = 75.0f + (WeaponDefOf(localWeapon).adsFov - 75.0f) * adsAmount;
+            cam.fovy = 75.0f + (WeaponDefOf(localWeapon).adsFov - 75.0f) * adsAmount +
+                       dodgeFx * 5.0f;
         }
         Vec3 camRight = Normalize(Cross(camFwd, Vec3{0, 1, 0}));
         if (LengthSq(camRight) < 0.01f) camRight = {1, 0, 0};
@@ -4629,6 +4711,17 @@ void main()
         // map from the light's view, once for real with the shadow shader.
     // Crescent (hilal) emblem for health kits: a small extruded crescent
     // prism lying flat on the kit lid, replacing the old red-cross boxes.
+    // Unit cube for basis-aligned corpse boxes (any fall axis).
+    Mesh unitCubeMesh{};
+    Material unitCubeMat{};
+    bool unitCubeReady = false;
+    auto EnsureUnitCube = [&]() {
+        if (unitCubeReady) return;
+        unitCubeReady = true;
+        unitCubeMesh = GenMeshCube(1.0f, 1.0f, 1.0f);
+        UploadMesh(&unitCubeMesh, false);
+        unitCubeMat = LoadMaterialDefault();
+    };
     Mesh healthCrescentMesh{};
     Material healthCrescentMat{};
     bool healthCrescentReady = false;
@@ -4849,15 +4942,20 @@ void main()
                 // (walk cycle, crouch, lean, weapon grip).
                 {
                     const float crouchA = e.crouchAmt;
+                    // Dodge-roll: tuck forward mid-roll (remote pose timer).
+                    const float dodgeProg =
+                        e.dodgeT > 0.0f ? ClampF(1.0f - e.dodgeT / kDodgeDuration, 0.0f, 1.0f) : 0.0f;
+                    const float dodgeCurve = std::sin(dodgeProg * 3.14159265f);
+                    const float bp = e.body.pitch + dodgeCurve * 0.85f;
                     float hSpd = std::sqrt(e.body.vel.x * e.body.vel.x + e.body.vel.z * e.body.vel.z);
                     float moveAmp = ClampF(hSpd / 4.5f, 0.0f, 1.0f);
                     if (!e.body.grounded) moveAmp = std::min(moveAmp, 0.35f);
                     if (e.body.swimming) moveAmp *= 0.45f;
                     const float ph = e.walkPhase;
                     const float bobOff = std::sin(ph * 2.0f) * 0.018f * moveAmp;
-                    const float hipY = 0.92f - crouchA * 0.37f;
-                    const float shoulderY = 1.42f - crouchA * 0.30f;
-                    const float headY = 1.60f - crouchA * 0.32f;
+                    const float hipY = 0.92f - crouchA * 0.37f - dodgeCurve * 0.18f;
+                    const float shoulderY = 1.42f - crouchA * 0.30f - dodgeCurve * 0.12f;
+                    const float headY = 1.60f - crouchA * 0.32f - dodgeCurve * 0.16f;
                     auto W = [&](float x, float y, float z) {
                         return feet + right * (x + e.leanVal * 0.18f * (y / 1.4f)) +
                                Vec3{0, y + bobOff, 0} + fwd * z;
@@ -4896,7 +4994,7 @@ void main()
                     }
 
                     // Torso (+ vest/backpack in detail mode).
-                    const float torsoPitch = e.body.pitch * 0.22f + crouchA * 0.30f;
+                    const float torsoPitch = bp * 0.22f + crouchA * 0.30f;
                     Vec3 torsoC = W(0.0f, (hipY + shoulderY) * 0.5f + 0.04f, 0.0f);
                     float torsoH = shoulderY - hipY + 0.34f;
                     DrawBoxOriented(torsoC, yaw, torsoPitch, {0.58f, torsoH, 0.34f}, torsoCol);
@@ -4914,21 +5012,21 @@ void main()
                     }
 
                     // Head: sphere + helmet (detail) or team cap.
-                    Vec3 headC = W(0.0f, headY, 0.03f) + fwd * (e.body.pitch * 0.04f) +
-                                 Vec3{0, e.body.pitch * 0.03f, 0};
+                    Vec3 headC = W(0.0f, headY, 0.03f) + fwd * (bp * 0.04f) +
+                                 Vec3{0, bp * 0.03f, 0};
                     DrawSphereEx(ToRay(headC), 0.155f, 10, 12, skin);
                     // Combat helmet + goggles for every soldier.
                     DrawBoxOriented(headC + Vec3{0, 0.10f, 0} + fwd * 0.01f, yaw,
-                                    e.body.pitch * 0.4f,
+                                    bp * 0.4f,
                                     realDetail ? Vec3{0.38f, 0.18f, 0.40f} : Vec3{0.36f, 0.15f, 0.38f},
                                     Color{58, 64, 54, 255});
                     DrawBoxOriented(headC + Vec3{0, 0.03f, 0} + fwd * 0.135f, yaw,
-                                    e.body.pitch * 0.4f, {0.25f, 0.07f, 0.05f},
+                                    bp * 0.4f, {0.25f, 0.07f, 0.05f},
                                     Color{18, 20, 24, 255});
 
                     // Arms posed on the weapon (grip/forend), knife guard,
                     // grenade wound back, free arm counter-swings.
-                    Vec3 Bd = ForwardFromYawPitch(yaw, e.body.pitch);
+                    Vec3 Bd = ForwardFromYawPitch(yaw, bp);
                     Vec3 gunG = W(0.18f, shoulderY - 0.05f, 0.40f);
                     Vec3 shR = W(0.33f, shoulderY, 0.0f);
                     Vec3 shL = W(-0.33f, shoulderY, 0.0f);
@@ -4963,13 +5061,13 @@ void main()
                     const Color accent{96, 100, 110, 255};
                     Vec3 tip = gunG + Bd * 0.75f;
                     auto gunBox = [&](Vec3 c, Vec3 size, Color col, float extraPitch = 0.0f) {
-                        DrawBoxOriented(c, yaw, e.body.pitch + extraPitch, size, col);
+                        DrawBoxOriented(c, yaw, bp + extraPitch, size, col);
                     };
                     if (isKnife) {
                         limb(handR - Bd * 0.07f, handR + Bd * 0.09f, 0.023f, 0.023f,
                              Color{96, 68, 44, 255});
                         Vec3 bladeDir = Normalize(Bd * 0.82f + U2 * 0.5f);
-                        DrawBoxOriented(handR + bladeDir * 0.30f, yaw, e.body.pitch - 0.55f,
+                        DrawBoxOriented(handR + bladeDir * 0.30f, yaw, bp - 0.55f,
                                         {0.02f, 0.06f, 0.46f}, Color{205, 212, 224, 255});
                     } else if (isGrenade) {
                         limb(handR + Vec3{0, -0.06f, 0}, handR + Vec3{0, 0.05f, 0},
@@ -4999,38 +5097,66 @@ void main()
                         tip = gunG + Bd * 0.74f;
                     }
                     if (e.muzzle > 0.0f && !isKnife && !isGrenade) {
-                        DrawBoxOriented(tip, yaw, e.body.pitch, {0.07f, 0.3f, 0.12f},
+                        DrawBoxOriented(tip, yaw, bp, {0.07f, 0.3f, 0.12f},
                                         Color{255, 190, 80, 255});
-                        DrawBoxOriented(tip, yaw, e.body.pitch, {0.3f, 0.07f, 0.12f},
+                        DrawBoxOriented(tip, yaw, bp, {0.3f, 0.07f, 0.12f},
                                         Color{255, 225, 140, 255});
                     }
                 }
             }
         }
 
-        // Corpses: fresh kills topple over (ragdoll-style fall, splayed
-        // limbs, weapon still in hand) and sink away after ~10 s.
+        // Corpses: randomized topples (backward / faceplant / sideways)
+        // with splayed limbs, a ground slide, dust on impact, and a
+        // sometimes-dropped weapon; they sink away after ~10 s.
+        EnsureUnitCube();
         for (const Corpse &c : corpses) {
             const double ageD = now - c.bornAt;
             if (ageD < 0.0 || ageD > 10.0) continue;
             const float cullD = forShadow ? 190.0f : 240.0f;
             if (LengthSq(c.pos - camPos) > cullD * cullD) continue;
             const float age = static_cast<float>(ageD);
-            const float t01 = ClampF(age / 0.45f, 0.0f, 1.0f);
+            const float t01 = ClampF(age / c.fallDur, 0.0f, 1.0f);
             const float ease = t01 * t01 * (3.0f - 2.0f * t01);
-            float th = c.fallSign * 1.45f * ease;
-            if (age > 0.45f)
-                th += c.fallSign * std::sin((age - 0.45f) * 16.0f) *
-                      std::exp(-(age - 0.45f) * 5.0f) * 0.07f;
+            float th = c.fallSign * c.fallMax * ease;
+            if (age > c.fallDur) {
+                const float bt = age - c.fallDur;
+                th += c.fallSign * std::sin(bt * 15.0f) * std::exp(-bt * 5.0f) * 0.06f;
+            }
             const float sink = age > 8.5f ? (age - 8.5f) / 1.5f * 0.55f : 0.0f;
-            Vec3 fwd{std::sin(c.yaw), 0.0f, -std::cos(c.yaw)};
-            Vec3 right = RightFromYaw(c.yaw);
-            const float cs = std::cos(th), sn = std::sin(th);
-            Vec3 uy = Vec3{0, 1, 0} * cs - fwd * sn; // body-up after the fall
-            Vec3 fz = Vec3{0, 1, 0} * sn + fwd * cs; // body-forward after the fall
-            Vec3 base = c.pos - Vec3{0, sink, 0};
+            const float yawNow = c.yaw + (c.seedA - 0.5f) * 0.7f * ease; // settle twist
+            Vec3 fwd0{std::sin(yawNow), 0.0f, -std::cos(yawNow)};
+            Vec3 right0 = RightFromYaw(yawNow);
+            const Vec3 axis = (c.fallAxisKind < 2) ? right0 : fwd0;
+            auto Rot = [](const Vec3 &v, const Vec3 &ax, float a) {
+                const float ca = std::cos(a), sa = std::sin(a);
+                return v * ca + Cross(ax, v) * sa + ax * (Dot(ax, v) * (1.0f - ca));
+            };
+            Vec3 uy = Rot(Vec3{0, 1, 0}, axis, th);
+            Vec3 fz = Rot(fwd0, axis, th);
+            Vec3 rx = Rot(right0, axis, th);
+            Vec3 slideDir = Cross(axis, Vec3{0, 1, 0}) * c.fallSign;
+            Vec3 slideOff{0, 0, 0};
+            {
+                const float sl = Length(slideDir);
+                if (sl > 0.001f) {
+                    const float st = ClampF((age - c.fallDur) / 0.4f, 0.0f, 1.0f);
+                    const float se = 1.0f - (1.0f - st) * (1.0f - st);
+                    slideOff = (slideDir / sl) * (c.slideDist * se);
+                }
+            }
+            Vec3 base = c.pos + slideOff - Vec3{0, sink, 0};
             auto W = [&](float x, float y, float z) {
-                return base + right * x + uy * y + fz * z;
+                return base + rx * x + uy * y + fz * z;
+            };
+            auto CBox = [&](const Vec3 &center, const Vec3 &size, Color col) {
+                unitCubeMat.maps[MATERIAL_MAP_DIFFUSE].color = col;
+                Matrix m{};
+                m.m0 = rx.x * size.x; m.m1 = rx.y * size.x; m.m2 = rx.z * size.x; m.m3 = 0.0f;
+                m.m4 = uy.x * size.y; m.m5 = uy.y * size.y; m.m6 = uy.z * size.y; m.m7 = 0.0f;
+                m.m8 = fz.x * size.z; m.m9 = fz.y * size.z; m.m10 = fz.z * size.z; m.m11 = 0.0f;
+                m.m12 = center.x; m.m13 = center.y; m.m14 = center.z; m.m15 = 1.0f;
+                DrawMesh(unitCubeMesh, unitCubeMat, m);
             };
             const Color pants{54, 58, 68, 255};
             const Color pantsDk{42, 45, 54, 255};
@@ -5043,31 +5169,34 @@ void main()
             for (int side = 0; side < 2; side++) {
                 const float sd = side == 0 ? 1.0f : -1.0f;
                 const float seed = side == 0 ? c.seedA : c.seedB;
-                const float a1 = 0.16f + seed * 0.45f;
-                const float a2 = a1 - 0.2f - (side == 0 ? c.seedB : c.seedA) * 0.45f;
-                Vec3 hip = W(sd * 0.16f, 0.92f, 0.0f);
+                const float seed2 = side == 0 ? c.seedB : c.seedA;
+                const float a1 = -0.15f + seed * 0.85f;
+                const float a2 = a1 - 0.15f - seed2 * 0.8f;
+                Vec3 hip = W(sd * (0.16f + seed * 0.05f), 0.92f, 0.0f);
                 Vec3 knee = hip + fz * (std::sin(a1) * 0.44f) + uy * (-std::cos(a1) * 0.44f);
                 Vec3 ankle = knee + fz * (std::sin(a2) * 0.44f) + uy * (-std::cos(a2) * 0.44f);
                 limb(hip, knee, 0.088f, 0.068f, pants);
                 limb(knee, ankle, 0.062f, 0.047f, pantsDk);
                 DrawSphereEx(ToRay(knee), 0.066f, 8, 10, pants);
-                DrawBoxOriented(ankle + fz * 0.07f - uy * 0.04f, c.yaw, a2 * 0.45f + th,
-                                {0.12f, 0.09f, 0.27f}, boot);
+                if (realDetail) CBox(knee + fz * 0.06f, {0.13f, 0.17f, 0.07f}, kit);
+                CBox(ankle + fz * 0.07f - uy * 0.04f, {0.12f, 0.09f, 0.27f}, boot);
             }
             Vec3 torsoC = W(0.0f, 1.17f, 0.0f);
-            DrawBoxOriented(torsoC, c.yaw, th + c.pitch * 0.2f, {0.58f, 0.84f, 0.34f}, c.team);
-            DrawBoxOriented(torsoC + fz * 0.20f, c.yaw, th + c.pitch * 0.2f,
-                            {0.48f, 0.60f, 0.08f}, kit);
-            Vec3 headC = W(0.0f, 1.62f, 0.03f);
+            CBox(torsoC, {0.58f, 0.84f, 0.34f}, c.team);
+            CBox(torsoC + fz * 0.20f, {0.48f, 0.60f, 0.08f}, kit);
+            Vec3 headC = W((c.seedB - 0.5f) * 0.16f * ease, 1.62f, 0.03f); // head lolls
             DrawSphereEx(ToRay(headC), 0.155f, 10, 12, skin);
-            DrawBoxOriented(headC + uy * 0.10f, c.yaw, th * 0.9f, {0.37f, 0.17f, 0.39f},
-                            Color{58, 64, 54, 255});
+            CBox(headC + uy * 0.10f + fz * 0.01f, {0.37f, 0.17f, 0.39f}, Color{58, 64, 54, 255});
+            CBox(headC + fz * 0.135f + uy * 0.03f, {0.25f, 0.07f, 0.05f}, Color{18, 20, 24, 255});
             Vec3 shR = W(0.33f, 1.42f, 0.0f);
             Vec3 shL = W(-0.33f, 1.42f, 0.0f);
-            Vec3 handR = W(0.42f + c.seedA * 0.35f, 1.05f - c.seedB * 0.3f, 0.30f + c.seedB * 0.3f);
-            Vec3 handL = W(-0.38f - c.seedB * 0.3f, 1.15f + c.seedA * 0.25f, 0.1f - c.seedA * 0.35f);
-            Vec3 elR = (shR + handR) * 0.5f - uy * 0.12f + right * 0.08f;
-            Vec3 elL = (shL + handL) * 0.5f - uy * 0.12f - right * 0.08f;
+            Vec3 handR = W(0.40f + c.seedA * 0.55f, 0.85f + (1.0f - c.seedB) * 0.55f,
+                           0.05f + c.seedB * 0.5f);
+            Vec3 handL = W(-0.38f - c.seedB * 0.5f, 0.9f + c.seedA * 0.5f,
+                           -0.15f + c.seedA * 0.45f);
+            if (c.seedA > 0.78f) handR = W(0.42f, 0.88f, -0.12f); // pinned under the hip
+            Vec3 elR = (shR + handR) * 0.5f - uy * 0.12f + rx * 0.08f;
+            Vec3 elL = (shL + handL) * 0.5f - uy * 0.12f - rx * 0.08f;
             limb(shR, elR, 0.066f, 0.054f, c.team);
             limb(elR, handR, 0.05f, 0.042f, c.team);
             limb(shL, elL, 0.066f, 0.054f, c.team);
@@ -5075,14 +5204,16 @@ void main()
             DrawSphereEx(ToRay(handR), 0.056f, 8, 10, skin);
             DrawSphereEx(ToRay(handL), 0.056f, 8, 10, skin);
             const Color gunCol{38, 40, 46, 255};
+            const Vec3 grip = c.dropped ? W(0.62f, 0.14f, 0.35f) : handR;
+            const Vec3 wdir = c.dropped ? Normalize(fz + rx * ((c.seedA - 0.5f) * 1.2f)) : fz;
             if (c.weapon == WeaponId::Knife) {
-                limb(handR, handR + fz * 0.3f + uy * 0.08f, 0.02f, 0.011f, Color{205, 212, 224, 255});
+                limb(grip, grip + wdir * 0.3f + uy * 0.06f, 0.02f, 0.011f, Color{205, 212, 224, 255});
             } else if (c.weapon == WeaponId::Grenade) {
-                limb(handR, handR + uy * 0.12f, 0.055f, 0.055f, Color{66, 76, 54, 255});
+                limb(grip, grip + uy * 0.12f, 0.055f, 0.055f, Color{66, 76, 54, 255});
             } else {
-                float bl = c.weapon == WeaponId::Sniper ? 0.95f
-                           : (c.weapon == WeaponId::Pistol ? 0.22f : 0.65f);
-                limb(handR - fz * 0.15f, handR + fz * bl, 0.035f, 0.03f, gunCol);
+                const float bl = c.weapon == WeaponId::Sniper ? 0.95f
+                                 : (c.weapon == WeaponId::Pistol ? 0.22f : 0.65f);
+                limb(grip - wdir * 0.15f, grip + wdir * bl, 0.035f, 0.03f, gunCol);
             }
         }
 
@@ -5328,11 +5459,18 @@ void main()
             float bobY = std::sin(bobPhase * 2.0f) * 0.012f;
             float bobX = std::cos(bobPhase) * 0.008f;
             if (!localBody.grounded) { bobY *= 0.3f; bobX *= 0.3f; }
+            float dodgeProgVm = localBody.dodgeT > 0.0f
+                                    ? ClampF(1.0f - localBody.dodgeT / kDodgeDuration, 0.0f, 1.0f)
+                                    : 0.0f;
+            float dodgeCurveVm = std::sin(dodgeProgVm * 3.14159265f);
+            float dodgeLatVm = dodgeProgVm > 0.0f
+                                   ? Dot(localBody.dodgeDir, RightFromYaw(localBody.yaw))
+                                   : 0.0f;
             float rt = reloadDuration > 0.0f ? reloadDuration : CurDef().reloadTime;
             float reloadDip = (reloadTimer > 0.0f && rt > 0.0f)
                                   ? std::sin((1.0f - reloadTimer / rt) * 3.14159f) * 0.16f : 0.0f;
-            Vec3 gunBase = camPos + camRight * (0.24f + bobX - leanVal * 0.05f) +
-                           camUp * (-0.21f + bobY - reloadDip) +
+            Vec3 gunBase = camPos + camRight * (0.24f + bobX + leanVal * 0.05f) +
+                           camUp * (-0.21f + bobY - reloadDip - dodgeCurveVm * 0.06f) +
                            camFwd * (0.54f - recoil * 0.07f - gunKick * 0.045f);
             float pitch = localBody.pitch + recoil * 0.03f + recoilPitchOff * 0.7f + gunKick * 0.012f;
             Color gunCol{42, 44, 50, 255};
@@ -5348,14 +5486,15 @@ void main()
                                       adsAmount > 0.6f && !vmTunerOpen;
             if (vm.ready && !scopedSniper) {
                 usedFbx = true;
-                float extraYaw = 0.0f, extraPitch = 0.0f, extraRoll = 0.0f;
+                float extraYaw = 0.0f, extraPitch = 0.0f;
+                float extraRoll = -camRoll * 1.8f + dodgeCurveVm * 0.45f * dodgeLatVm;
                 if (drawWeapon == WeaponId::Knife && vm.player.swingAnim < 0 && swingTimer > 0.0f) {
                     // No swing animation in the pack: swing procedurally.
                     float swing = 1.0f - swingTimer / WeaponDefOf(WeaponId::Knife).fireInterval;
                     float chop = std::sin(swing * 3.14159f);
                     extraYaw = -chop * 0.7f;
                     extraPitch = -chop * 0.4f;
-                    extraRoll = chop * 0.9f;
+                    extraRoll += chop * 0.9f;
                 }
                 Vec3 origin = gunBase + camRight * settings.vmOffX[static_cast<size_t>(drawWeapon)] +
                               camUp * settings.vmOffY[static_cast<size_t>(drawWeapon)] +
@@ -5578,7 +5717,7 @@ void main()
                 if (hintTimer > 0.0f && localAlive) {
                     const char *hint = touchMode
                         ? "Left stick move \xC2\xB7 right-drag look \xC2\xB7 DRIVE button enters a car"
-                        : "WASD move \xC2\xB7 F drive a car \xC2\xB7 Q/E peek \xC2\xB7 Shift sprint \xC2\xB7 R reload";
+                        : "WASD move \xC2\xB7 F drive a car \xC2\xB7 Q/E peek \xC2\xB7 Shift sprint \xC2\xB7 C dodge (sprinting) \xC2\xB7 R reload";
                     DrawText(hint, 16, static_cast<int>(sh - 30.0f), 17, Color{235, 242, 252, 210});
                 }
 

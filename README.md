@@ -30,10 +30,16 @@ offline mode with bots so it is always immediately playable.
   despawns after 30 s). **Armor vests** (+100 armor, absorbs 65% of damage)
   spawn at random spots on the map and respawn elsewhere 20 s after pickup.
   The kill feed draws a small **weapon icon** between killer and victim.
-  Deaths topple into ragdoll-style corpses that sink away after 10 s, and
+  Deaths topple into randomized ragdoll-style corpses (backward, faceplant
+  or sideways falls with a ground slide, dust burst and sometimes a dropped
+  weapon) that sink away after 10 s. Headshots play a special metallic
+  *dink*. Pickups never spawn on top of another item. And
   every soldier wears a helmet, plate carrier and goggles.
 - **Half-Life style movement** — Quake/HL air-accelerate + ground-friction skip:
-  hold jump and strafe to bunny-hop and build speed past walk speed.
+  hold jump and strafe to bunny-hop and build speed past walk speed. Press `C`
+  **while sprinting** to dodge-roll in your move direction (burst of speed,
+  camera roll, whoosh; ~1 s cooldown). Only the sniper aims down sights —
+  M4/pistol stay hip-fire.
 - **Directional shadows** — real-time PCF shadow mapping (custom shader on the
   raylib shadowmap technique) so blocks, players and grenades cast shadows; falls
   back to flat lighting + blob shadows on GPUs where shaders fail.

@@ -34,6 +34,8 @@ PcmSfx GenerateSniperShot();  // heavy long crack + echo tail
 PcmSfx GenerateGrenadeThrow();// hand throw whoosh
 PcmSfx GenerateExplosionBoom();// deep explosion rumble
 PcmSfx GeneratePickupChime(); // pickup jingle
+PcmSfx GenerateHeadshot();    // bright metallic "dink" for a headshot hit
+PcmSfx GenerateDodgeWhoosh(); // airy sweep when a dodge-roll triggers
 
 float PeakAbs(const PcmSfx &sfx);
 double RmsLevel(const PcmSfx &sfx);
