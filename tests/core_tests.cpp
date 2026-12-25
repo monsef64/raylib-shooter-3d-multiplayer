@@ -305,6 +305,13 @@ static void TestProtocol() {
         CHECK(ParseWeaponSync(MakeWeaponSync(8, 3, 2), ws));
         CHECK(ws.playerId == 8 && ws.weapon == 3 && ws.specialAmmo == 2);
         CHECK(!ParseGrenadeState(MakeExplosion({0, 0, 0}), gs));
+        HealthPickupMsg hp;
+        CHECK(ParseHealthPickup(MakeHealthPickup(0, 42, {3, 1.5f, -2}), hp));
+        CHECK(hp.action == 0 && hp.id == 42);
+        CHECK_NEAR(hp.pos.y, 1.5f, 1e-5f);
+        CHECK(ParseHealthPickup(MakeHealthPickup(1, 42, {0, 0, 0}), hp));
+        CHECK(hp.action == 1 && hp.id == 42);
+        CHECK(!ParseHealthPickup(MakeExplosion({0, 0, 0}), hp));
         CHECK(kProtocolVersion == 5);
         CHECK(kMaxBots == 100000);
         {   // Input / vehicle packets round-trip (protocol v4).
@@ -447,11 +454,12 @@ static void TestSettings() {
     s.viewmodelSniper = "C:/packs/sniper.fbx";
     s.viewmodelKnife = "assets/models/knife.fbx";
     s.viewmodelGrenade = "assets/models/throwable_grenade.fbx";
-    s.vmOffsetX = 0.25f;
-    s.vmOffsetY = -0.1f;
-    s.vmYawDeg = 90.0f;
-    s.vmPitchDeg = -12.5f;
-    s.vmScale = 1.5f;
+    s.vmOffX[0] = 0.25f;    // M4 offset x
+    s.vmOffY[0] = -0.1f;    // M4 offset y
+    s.vmYaw[0] = 90.0f;     // M4 yaw
+    s.vmPitch[0] = -12.5f;  // M4 pitch
+    s.vmScale[3] = 1.5f;    // sniper scale (per-weapon tune)
+    s.vmRoll[2] = 33.0f;    // knife roll
     CHECK(s.Save(path));
     Settings loaded;
     CHECK(loaded.Load(path));
@@ -476,12 +484,14 @@ static void TestSettings() {
     CHECK(loaded.viewmodelKnife == "assets/models/knife.fbx");
     CHECK(loaded.viewmodelGrenade == "assets/models/throwable_grenade.fbx");
     CHECK(loaded.viewmodelPistol.empty()); // unset paths stay empty (= auto-discover)
-    CHECK_NEAR(loaded.vmOffsetX, 0.25f, 1e-4f);
-    CHECK_NEAR(loaded.vmOffsetY, -0.1f, 1e-4f);
-    CHECK_NEAR(loaded.vmYawDeg, 90.0f, 1e-4f);
-    CHECK_NEAR(loaded.vmPitchDeg, -12.5f, 1e-4f);
-    CHECK_NEAR(loaded.vmScale, 1.5f, 1e-4f);
-    CHECK(Settings().vmScale == 1.0f && Settings().viewmodelM4.empty());
+    CHECK_NEAR(loaded.vmOffX[0], 0.25f, 1e-4f);
+    CHECK_NEAR(loaded.vmOffY[0], -0.1f, 1e-4f);
+    CHECK_NEAR(loaded.vmYaw[0], 90.0f, 1e-4f);
+    CHECK_NEAR(loaded.vmPitch[0], -12.5f, 1e-4f);
+    CHECK_NEAR(loaded.vmScale[3], 1.5f, 1e-4f);
+    CHECK_NEAR(loaded.vmRoll[2], 33.0f, 1e-4f);
+    CHECK_NEAR(loaded.vmScale[0], 1.0f, 1e-4f); // untouched weapons keep defaults
+    CHECK(Settings().vmScale[0] == 1.0f && Settings().viewmodelM4.empty());
     std::remove(path);
 
     // Out-of-range values are clamped on load.
@@ -495,8 +505,23 @@ static void TestSettings() {
     CHECK(clamped.volume <= 1.0f && clamped.mouseSens >= 0.1f && clamped.bots == 100000);
     CHECK(clamped.mapId == 1); // out-of-range map clamped to City
     CHECK(clamped.jumpKey == 1024); // key codes clamped
-    CHECK(clamped.vmScale == 10.0f && clamped.vmOffsetX == 2.0f && clamped.vmYawDeg == 360.0f);
+    CHECK(clamped.vmScale[0] == 10.0f && clamped.vmOffX[0] == 2.0f && clamped.vmYaw[0] == 360.0f);
+    CHECK(clamped.vmScale[4] == 10.0f); // legacy global keys clamp for every weapon
     std::remove("core_test_bad.cfg");
+
+    // Legacy global vm keys apply to every weapon; per-weapon keys override.
+    {
+        std::ofstream out("core_test_vm.cfg");
+        out << "vm_offset_x=0.5\nvm_m4_x=0.9\nvm_sniper_scale=2.5\n";
+    }
+    Settings legacy;
+    CHECK(legacy.Load("core_test_vm.cfg"));
+    CHECK_NEAR(legacy.vmOffX[0], 0.9f, 1e-4f);  // m4 overridden
+    CHECK_NEAR(legacy.vmOffX[3], 0.5f, 1e-4f);  // sniper from global
+    CHECK_NEAR(legacy.vmOffX[4], 0.5f, 1e-4f);  // grenade from global
+    CHECK_NEAR(legacy.vmScale[3], 2.5f, 1e-4f);
+    CHECK_NEAR(legacy.vmScale[0], 1.0f, 1e-4f);
+    std::remove("core_test_vm.cfg");
 }
 
 #ifndef BLOCKYARD_FBX_FIXTURES
@@ -745,6 +770,9 @@ static void TestWeapons() {
     CHECK_NEAR(kSniperPickupPos.y, 1.5f, 1e-6f);
     CHECK_NEAR(kSniperPickupPos.z, 0.0f, 1e-6f);
     CHECK(kSniperPickupRespawnSeconds >= 10.0f);
+    CHECK(kHealthPackHeal == 50);
+    CHECK(kHealthPackLifetimeSeconds >= 10.0);
+    CHECK(kMaxHealthPacks > 0);
 }
 
 static void TestRecoilAndSkills() {

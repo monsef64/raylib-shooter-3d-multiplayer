@@ -24,6 +24,8 @@ offline mode with bots so it is always immediately playable.
   20 s), and **grenades** (3 carried, click to throw: gravity, bounce, 2.5 s
   fuse, splash damage + knockback — grenade jumping works). Everyone respawns
   with the M4, pistol, knife and 3 grenades. Switch with `1`–`5` or the wheel.
+  Kills drop a **health pack** (+50 HP) where the victim fell — grab it before
+  the enemy does (it despawns after 25 s).
 - **Half-Life style movement** — Quake/HL air-accelerate + ground-friction skip:
   hold jump and strafe to bunny-hop and build speed past walk speed.
 - **Directional shadows** — real-time PCF shadow mapping (custom shader on the
@@ -124,6 +126,7 @@ offline mode with bots so it is always immediately playable.
 | `Tab` (hold) | Scoreboard |
 | `Esc` | Pause / menu |
 | `` ` `` (backtick) | Developer console — type `help` for cheats |
+| ``vmtune`` (console) | Viewmodel tuner: position FBX weapons with sliders/keys |
 
 CLI helpers: `./blockyard3d --offline [--bots N]`, `--host`, `--connect 192.168.1.5[:7777]`,
 `--name <name>`.
@@ -189,11 +192,20 @@ loadviewmodel m4 C:\packs\fps\rifle.fbx   load any path (saved to save.cfg)
 unloadviewmodel m4 | all               back to the box viewmodel
 vm_anim                                list the current weapon's animations
 vm_play fire                           play a matching animation once
+vmtune [weapon]                        interactive viewmodel tuner (see below)
 vm_offset 0.05 -0.02 0.10              nudge placement (metres, camera space)
 vm_rotate 0 180 0                      yaw/pitch/roll in degrees
 vm_scale 1.2                           uniform scale
-vm_reset                               back to defaults
+vm_reset                               reset the current weapon's tune
 ```
+
+**Viewmodel tuner:** run ``vmtune`` (optionally `vmtune sniper`) to open an
+interactive positioner — the weapon model previews big in the centre of the
+screen (drag to orbit it, wheel to zoom) with sliders for offset X/Y/Z, yaw,
+pitch, roll and scale, per weapon. Keyboard: `1`-`5`/`Tab` switch weapon,
+arrows/WASD offset, `R`/`F` pitch, `T`/`G` yaw, `Z`/`X` roll, `+`/`-` scale
+(hold `Shift` for coarse steps). `Esc` or **Done** saves and closes; tuning
+is stored per weapon in `save.cfg` (the old global `vm_*` keys still load).
 
 `loadviewmodel` paths (and all `vm_*` tuning) persist in `save.cfg`, so a
 pack outside the repo folder works too. Use the tune commands when a model

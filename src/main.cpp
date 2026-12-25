@@ -904,6 +904,12 @@ void main()
     int localGrenades = kGrenadesOnSpawn; // grenades carried (host-authoritative)
     bool hasSniper = false;               // picked up the sniper since last death
     float adsAmount = 0.0f;               // 0 hip .. 1 aiming down sights
+    // Viewmodel tuner mode (console `vmtune`): freezes player input, shows a
+    // centered preview of the selected weapon's model with sliders/keys.
+    bool vmTunerOpen = false;
+    WeaponId vmTunerWeapon = WeaponId::M4;
+    float tunerOrbitYaw = 0.7f, tunerOrbitPitch = 0.3f, tunerDist = 1.15f;
+    float tunerSaveTimer = 0.0f;
     float swingTimer = 0.0f;
     double dryToastAt = -100.0;
     float fireCooldown = 0.0f;
@@ -954,6 +960,10 @@ void main()
     std::map<uint64_t, GrenadeFx> grenadesFx; // visuals (key: ownerId<<32 | seq)
     struct HostGrenade { uint32_t ownerId = 0, seq = 0; Vec3 pos, vel; float age = 0.0f; bool alive = true; };
     std::vector<HostGrenade> hostGrenades; // host-authoritative thrown grenades
+    struct HealthPickupItem { uint32_t id = 0; Vec3 pos; double despawnAt = 0.0; };
+    std::vector<HealthPickupItem> healthPickups; // host-authoritative drops
+    uint32_t nextHealthPickupId = 1;
+    std::map<uint32_t, Vec3> healthPickupsFx; // visuals (host-local + clients)
     bool sniperAvailable = true;
     double sniperRespawnAt = -1.0;
     float shakeAmp = 0.0f;
@@ -1034,6 +1044,9 @@ void main()
         fireCooldown = 0.0f;
         grenadesFx.clear();
         hostGrenades.clear();
+        healthPickups.clear();
+        healthPickupsFx.clear();
+        nextHealthPickupId = 1;
         sniperAvailable = true;
         sniperRespawnAt = -1.0;
         toasts.clear();
@@ -1197,6 +1210,21 @@ void main()
         FbxViewmodel &vm = viewmodels[static_cast<size_t>(w)];
         if (vm.ready) vm.player.TriggerEquip(vm.model);
     };
+    auto VmTuneFor = [&](WeaponId w) -> FbxViewmodelTune {
+        const size_t i = static_cast<size_t>(w);
+        FbxViewmodelTune t;
+        t.yawDeg = settings.vmYaw[i];
+        t.pitchDeg = settings.vmPitch[i];
+        t.rollDeg = settings.vmRoll[i];
+        t.scale = settings.vmScale[i];
+        return t;
+    };
+    auto CloseVmTuner = [&]() {
+        if (!vmTunerOpen) return;
+        vmTunerOpen = false;
+        settings.Save();
+        if (state == AppState::InGame) DisableCursor();
+    };
 
     auto SetConsoleOpen = [&](bool open) {
         if (consoleOpen == open) return;
@@ -1209,6 +1237,15 @@ void main()
         } else if (state == AppState::InGame) {
             DisableCursor();
         }
+    };
+
+    auto OpenVmTuner = [&](WeaponId w) {
+        vmTunerWeapon = w;
+        vmTunerOpen = true;
+        SetConsoleOpen(false);
+        EnableCursor();
+        FbxViewmodel &tvm = viewmodels[static_cast<size_t>(w)];
+        if (tvm.ready) tvm.player.TriggerEquip(tvm.model);
     };
 
     // ---- Footstep audio -------------------------------------------------------
@@ -1372,6 +1409,23 @@ void main()
         }
     };
 
+    auto BroadcastHealthTaken = [&](uint32_t id) {
+        healthPickupsFx.erase(id);
+        if (!offline) transport->Broadcast(MakeHealthPickup(1, id, {0, 0, 0}));
+    };
+    // A health pack drops where a player/bot died (host-authoritative;
+    // mirrored into the local FX map so the host sees it too).
+    auto SpawnHealthPack = [&](const Vec3 &pos) {
+        if (static_cast<int>(healthPickups.size()) >= kMaxHealthPacks) {
+            BroadcastHealthTaken(healthPickups.front().id);
+            healthPickups.erase(healthPickups.begin());
+        }
+        const uint32_t id = nextHealthPickupId++;
+        healthPickups.push_back({id, pos, now + kHealthPackLifetimeSeconds});
+        healthPickupsFx[id] = pos;
+        if (!offline) transport->Broadcast(MakeHealthPickup(0, id, pos));
+    };
+
     applyDamageHost = [&](PlayerEnt *victim, uint32_t attackerId, uint32_t damage, uint32_t seq) {
         if (!victim || !victim->alive) return;
         if (victim->god) return; // console god cheat
@@ -1385,6 +1439,7 @@ void main()
             victim->alive = false;
             victim->deaths++;
             victim->respawnAt = now + kRespawnDelay;
+            SpawnHealthPack(victim->id == localId ? localBody.pos : victim->body.pos);
             PlayerEnt *killer = EntOf(attackerId);
             if (killer && killer->id != victim->id) killer->kills++;
             if (!offline) {
@@ -1631,6 +1686,43 @@ void main()
             sniperRespawnAt = -1.0;
             if (!offline) transport->Broadcast(MakePickupSync(true));
             if (!hasSniper) AddToast("The sniper is back at the centre!", 0);
+        }
+    };
+
+    // Health packs: despawn after their lifetime; first hurt living player
+    // to touch one heals (host-authoritative).
+    auto HostHealthCheck = [&]() {
+        for (size_t i = 0; i < healthPickups.size();) {
+            HealthPickupItem &pk = healthPickups[i];
+            if (now >= pk.despawnAt) {
+                BroadcastHealthTaken(pk.id);
+                healthPickups.erase(healthPickups.begin() + static_cast<long>(i));
+                continue;
+            }
+            bool taken = false;
+            ForEachActiveEnt([&](PlayerEnt &e) {
+                if (taken || !e.alive || e.health >= 100) return true;
+                Vec3 feet = e.id == localId ? localBody.pos : e.body.pos;
+                float dx = feet.x - pk.pos.x, dz = feet.z - pk.pos.z;
+                float dy = std::abs(feet.y - pk.pos.y);
+                if (dx * dx + dz * dz < 1.3f * 1.3f && dy < 2.2f) {
+                    int nh = static_cast<int>(e.health) + kHealthPackHeal;
+                    if (nh > 100) nh = 100;
+                    e.health = static_cast<decltype(e.health)>(nh);
+                    if (!offline) BroadcastHealthSync(e);
+                    if (e.id == localId && IsAudioDeviceReady())
+                        sfx.Play(sfx.pickup, settings.volume, 1.0f);
+                    taken = true;
+                    return false;
+                }
+                return true;
+            });
+            if (taken) {
+                BroadcastHealthTaken(pk.id);
+                healthPickups.erase(healthPickups.begin() + static_cast<long>(i));
+                continue;
+            }
+            ++i;
         }
     };
 
@@ -1925,6 +2017,8 @@ void main()
                                                                    o.deaths, o.alive));
                 }
                 transport->SendToPeer(msg.peer, MakePickupSync(sniperAvailable));
+                for (const HealthPickupItem &pk : healthPickups)
+                    transport->SendToPeer(msg.peer, MakeHealthPickup(0, pk.id, pk.pos));
                 for (auto &kv2 : ents) {
                     const PlayerEnt &o = kv2.second;
                     if (o.weapon != WeaponId::M4 || o.grenades > 0)
@@ -2372,6 +2466,13 @@ void main()
             sniperAvailable = ps.available;
             break;
         }
+        case Pkt::HealthPickup: {
+            HealthPickupMsg hp;
+            if (!ParseHealthPickup(msg.data, hp)) break;
+            if (hp.action == 0) healthPickupsFx[hp.id] = hp.pos;
+            else healthPickupsFx.erase(hp.id);
+            break;
+        }
         case Pkt::WeaponSync: {
             WeaponSyncMsg ws;
             if (!ParseWeaponSync(msg.data, ws)) break;
@@ -2732,12 +2833,13 @@ void main()
             return n;
         };
         auto vmTuneLine = [&]() {
-            char buf[192];
+            const size_t i = static_cast<size_t>(localWeapon);
+            char buf[256];
             std::snprintf(buf, sizeof(buf),
-                          "vm tune: offset (%.2f %.2f %.2f) yaw %.1f pitch %.1f roll %.1f scale %.2f",
-                          settings.vmOffsetX, settings.vmOffsetY, settings.vmOffsetZ,
-                          settings.vmYawDeg, settings.vmPitchDeg, settings.vmRollDeg,
-                          settings.vmScale);
+                          "%s vm tune: offset (%.2f %.2f %.2f) yaw %.1f pitch %.1f roll %.1f scale %.2f",
+                          vmWeaponLabels[i], settings.vmOffX[i], settings.vmOffY[i],
+                          settings.vmOffZ[i], settings.vmYaw[i], settings.vmPitch[i],
+                          settings.vmRoll[i], settings.vmScale[i]);
             AddConsoleLine(buf, 1);
         };
         auto hostOnly = [&]() {
@@ -2761,7 +2863,8 @@ void main()
             AddConsoleLine("  loadviewmodel <m4|pistol|knife|sniper|grenade> <path.fbx>");
             AddConsoleLine("  unloadviewmodel <weapon|all>  back to box viewmodel");
             AddConsoleLine("  vm_anim / vm_play <name>      list / play FBX animations");
-            AddConsoleLine("  vm_offset/vm_rotate/vm_scale/vm_reset  tune FBX placement");
+            AddConsoleLine("  vm_offset/vm_rotate/vm_scale/vm_reset  tune FBX placement (current weapon)");
+            AddConsoleLine("  vmtune [weapon]     interactive viewmodel positioner (sliders + keys)");
           AddConsoleLine("  botskill <level>  novice|average|veteran|elite (host)");
             AddConsoleLine("  map / version / echo <text> / clear");
         } else if (cmd == "clear") {
@@ -3033,40 +3136,66 @@ void main()
         } else if (cmd == "vm_offset") {
             float v[3] = {0, 0, 0};
             int n = parseFloats(arg, v, 3);
+            const size_t i = static_cast<size_t>(localWeapon);
             if (n == 3) {
                 auto cl = [](float x) { return std::max(-2.0f, std::min(2.0f, x)); };
-                settings.vmOffsetX = cl(v[0]);
-                settings.vmOffsetY = cl(v[1]);
-                settings.vmOffsetZ = cl(v[2]);
+                settings.vmOffX[i] = cl(v[0]);
+                settings.vmOffY[i] = cl(v[1]);
+                settings.vmOffZ[i] = cl(v[2]);
                 settings.Save();
             }
             vmTuneLine();
         } else if (cmd == "vm_rotate") {
             float v[3] = {0, 0, 0};
             int n = parseFloats(arg, v, 3);
+            const size_t i = static_cast<size_t>(localWeapon);
             if (n == 3) {
                 auto cl = [](float x) { return std::max(-360.0f, std::min(360.0f, x)); };
-                settings.vmYawDeg = cl(v[0]);
-                settings.vmPitchDeg = cl(v[1]);
-                settings.vmRollDeg = cl(v[2]);
+                settings.vmYaw[i] = cl(v[0]);
+                settings.vmPitch[i] = cl(v[1]);
+                settings.vmRoll[i] = cl(v[2]);
                 settings.Save();
             }
             vmTuneLine();
         } else if (cmd == "vm_scale") {
             float v[1] = {0};
             int n = parseFloats(arg, v, 1);
+            const size_t i = static_cast<size_t>(localWeapon);
             if (n == 1 && v[0] > 0.0f) {
-                settings.vmScale = std::max(0.01f, std::min(10.0f, v[0]));
+                settings.vmScale[i] = std::max(0.01f, std::min(10.0f, v[0]));
                 settings.Save();
             }
             vmTuneLine();
         } else if (cmd == "vm_reset") {
-            settings.vmOffsetX = settings.vmOffsetY = settings.vmOffsetZ = 0.0f;
-            settings.vmYawDeg = settings.vmPitchDeg = settings.vmRollDeg = 0.0f;
-            settings.vmScale = 1.0f;
+            const size_t i = static_cast<size_t>(localWeapon);
+            settings.vmOffX[i] = settings.vmOffY[i] = settings.vmOffZ[i] = 0.0f;
+            settings.vmYaw[i] = settings.vmPitch[i] = settings.vmRoll[i] = 0.0f;
+            settings.vmScale[i] = 1.0f;
             settings.Save();
-            AddConsoleLine("Viewmodel tune reset.", 1);
+            AddConsoleLine(std::string("Viewmodel tune reset for ") + vmWeaponLabels[i] + ".", 1);
             vmTuneLine();
+        } else if (cmd == "vmtune") {
+            if (arg == "off") {
+                CloseVmTuner();
+                AddConsoleLine("Viewmodel tuner closed (tune saved).", 1);
+            } else {
+                WeaponId w = localWeapon;
+                bool okarg = true;
+                if (!arg.empty()) {
+                    int wi = parseVmWeapon(arg);
+                    if (wi >= 0) w = static_cast<WeaponId>(wi);
+                    else okarg = false;
+                }
+                if (okarg) {
+                    OpenVmTuner(w);
+                    AddConsoleLine(std::string("Viewmodel tuner open for ") +
+                                       vmWeaponLabels[static_cast<size_t>(w)] +
+                                       " (Esc or Done saves + closes).",
+                                   1);
+                } else {
+                    AddConsoleLine("Usage: vmtune [m4|pistol|knife|sniper|grenade|off]", 2);
+                }
+            }
         } else if (cmd == "map") {
             AddConsoleLine(std::string("Map: ") + map.name + " (" +
                                std::to_string(static_cast<int>(map.halfSize * 2.0f)) + "x" +
@@ -3213,7 +3342,9 @@ void main()
         }
 
         // ---- Pause toggling ----
-        if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && consoleOpen) {
+        if (state == AppState::InGame && vmTunerOpen && IsKeyPressed(KEY_ESCAPE)) {
+            CloseVmTuner(); // Esc closes the tuner first, not pause
+        } else if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && consoleOpen) {
             SetConsoleOpen(false); // Esc closes the console first, not pause
         } else if (state == AppState::InGame && IsKeyPressed(KEY_ESCAPE) && !chatting) {
             state = AppState::Paused;
@@ -3311,6 +3442,7 @@ void main()
                 }
                 StepHostGrenades(dt);
                 HostSniperPickupCheck();
+                HostHealthCheck();
             }
 
             // Respawn timers.
@@ -3401,6 +3533,64 @@ void main()
 
         // ---- Local player simulation ----
         if (state == AppState::InGame) {
+            // Viewmodel tuner keys (player input is gated off while open).
+            if (vmTunerOpen) {
+                const size_t ti = static_cast<size_t>(vmTunerWeapon);
+                bool changed = false;
+                auto tNudge = [&](float &v, float d, float lo, float hi) {
+                    v = std::max(lo, std::min(hi, v + d));
+                    changed = true;
+                };
+                const float fast = IsKeyDown(KEY_LEFT_SHIFT) ? 5.0f : 1.0f;
+                WeaponId before = vmTunerWeapon;
+                if (IsKeyPressed(KEY_ONE)) vmTunerWeapon = WeaponId::M4;
+                else if (IsKeyPressed(KEY_TWO)) vmTunerWeapon = WeaponId::Pistol;
+                else if (IsKeyPressed(KEY_THREE)) vmTunerWeapon = WeaponId::Knife;
+                else if (IsKeyPressed(KEY_FOUR)) vmTunerWeapon = WeaponId::Sniper;
+                else if (IsKeyPressed(KEY_FIVE)) vmTunerWeapon = WeaponId::Grenade;
+                else if (IsKeyPressed(KEY_TAB)) {
+                    int nx = static_cast<int>(vmTunerWeapon) + 1;
+                    if (nx >= static_cast<int>(WeaponId::Count)) nx = 0;
+                    vmTunerWeapon = static_cast<WeaponId>(nx);
+                }
+                if (vmTunerWeapon != before) {
+                    FbxViewmodel &tvm = viewmodels[static_cast<size_t>(vmTunerWeapon)];
+                    if (tvm.ready) tvm.player.TriggerEquip(tvm.model);
+                }
+                const float od = 0.55f * dt * fast;   // offset speed (m/s)
+                const float ad = 55.0f * dt * fast;   // angle speed (deg/s)
+                if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D)) tNudge(settings.vmOffX[ti], od, -2.0f, 2.0f);
+                if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A)) tNudge(settings.vmOffX[ti], -od, -2.0f, 2.0f);
+                if (IsKeyDown(KEY_UP)) tNudge(settings.vmOffY[ti], od, -2.0f, 2.0f);
+                if (IsKeyDown(KEY_DOWN)) tNudge(settings.vmOffY[ti], -od, -2.0f, 2.0f);
+                if (IsKeyDown(KEY_W)) tNudge(settings.vmOffZ[ti], od, -2.0f, 2.0f);
+                if (IsKeyDown(KEY_S)) tNudge(settings.vmOffZ[ti], -od, -2.0f, 2.0f);
+                if (IsKeyDown(KEY_R)) tNudge(settings.vmPitch[ti], ad, -360.0f, 360.0f);
+                if (IsKeyDown(KEY_F)) tNudge(settings.vmPitch[ti], -ad, -360.0f, 360.0f);
+                if (IsKeyDown(KEY_T)) tNudge(settings.vmYaw[ti], ad, -360.0f, 360.0f);
+                if (IsKeyDown(KEY_G)) tNudge(settings.vmYaw[ti], -ad, -360.0f, 360.0f);
+                if (IsKeyDown(KEY_X)) tNudge(settings.vmRoll[ti], ad, -360.0f, 360.0f);
+                if (IsKeyDown(KEY_Z)) tNudge(settings.vmRoll[ti], -ad, -360.0f, 360.0f);
+                if (IsKeyDown(KEY_EQUAL)) tNudge(settings.vmScale[ti], 0.6f * dt * fast, 0.05f, 5.0f);
+                if (IsKeyDown(KEY_MINUS)) tNudge(settings.vmScale[ti], -0.6f * dt * fast, 0.05f, 5.0f);
+                tunerSaveTimer -= dt;
+                if (changed && tunerSaveTimer <= 0.0f) {
+                    settings.Save();
+                    tunerSaveTimer = 0.3f;
+                }
+                // Drag outside the panel orbits the preview; wheel zooms it.
+                const float panelX = static_cast<float>(GetScreenWidth()) - 348.0f;
+                Vector2 mp = GetMousePosition();
+                bool overPanel = mp.x >= panelX && mp.y >= 56.0f && mp.y <= 580.0f;
+                if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !overPanel) {
+                    Vector2 md = GetMouseDelta();
+                    tunerOrbitYaw -= md.x * 0.008f;
+                    tunerOrbitPitch = std::max(-1.4f, std::min(1.4f, tunerOrbitPitch - md.y * 0.008f));
+                }
+                float twheel = GetMouseWheelMove();
+                if (twheel != 0.0f)
+                    tunerDist = std::max(0.45f, std::min(3.0f, tunerDist - twheel * 0.12f));
+            }
             // Mouse look. While driving, the mouse orbits the chase camera
             // around the car instead of turning the (seated) player.
             // Aim down sights (RMB): smooth blend, slower look while aimed.
@@ -3574,7 +3764,7 @@ void main()
             }
 
             MoveInput input;
-            if (!chatting && !consoleOpen && localAlive) {
+            if (!chatting && !consoleOpen && !vmTunerOpen && localAlive) {
                 Vec3 fwd{std::sin(localBody.yaw), 0.0f, -std::cos(localBody.yaw)};
                 Vec3 right = RightFromYaw(localBody.yaw);
                 Vec3 wish{0, 0, 0};
@@ -3589,7 +3779,7 @@ void main()
                              (IsKeyPressed(settings.jumpKey) || IsKeyDown(settings.jumpKey));
                 input.crouch = settings.crouchKey > 0 && IsKeyDown(settings.crouchKey);
             }
-            if (touchMode && localAlive && !chatting && !consoleOpen) {
+            if (touchMode && localAlive && !chatting && !consoleOpen && !vmTunerOpen) {
                 if (touch.jump) input.jump = true;
                 if (touchCrouch) input.crouch = true;
                 if (drivingVehicle < 0) {
@@ -3607,7 +3797,7 @@ void main()
             // camera offset/roll and the network lean value.
             {
                 float leanTarget = 0.0f;
-                if (!chatting && !consoleOpen && localAlive) {
+                if (!chatting && !consoleOpen && !vmTunerOpen && localAlive) {
                     if (settings.leanRightKey > 0 && IsKeyDown(settings.leanRightKey)) leanTarget += 1.0f;
                     if (settings.leanLeftKey > 0 && IsKeyDown(settings.leanLeftKey)) leanTarget -= 1.0f;
                 }
@@ -3630,7 +3820,7 @@ void main()
             // Driving inputs: W/S throttle, A/D steer, Space brake, F enter/exit.
             vehThrottle = 0.0f;
             vehSteer = 0.0f;
-            if (localAlive && !chatting && !consoleOpen) {
+            if (localAlive && !chatting && !consoleOpen && !vmTunerOpen) {
                 if ((settings.interactKey > 0 && IsKeyPressed(settings.interactKey)) ||
                     touch.interactQueued) {
                     touch.interactQueued = false;
@@ -3760,7 +3950,7 @@ void main()
                     reloadTimer = 0.0f;
                 }
             }
-            if (localAlive && !chatting && !consoleOpen) {
+            if (localAlive && !chatting && !consoleOpen && !vmTunerOpen) {
                 if (IsKeyPressed(KEY_ONE)) SwitchWeapon(WeaponId::M4);
                 else if (IsKeyPressed(KEY_TWO)) SwitchWeapon(WeaponId::Pistol);
                 else if (IsKeyPressed(KEY_THREE)) SwitchWeapon(WeaponId::Knife);
@@ -3783,7 +3973,7 @@ void main()
                 if (((settings.reloadKey > 0 && IsKeyPressed(settings.reloadKey)) ||
                      touch.reloadQueued) &&
                     reloadTimer <= 0.0f && def.magSize > 0 &&
-                    CurAmmo() < def.magSize && localAlive && !chatting && !consoleOpen) {
+                    CurAmmo() < def.magSize && localAlive && !chatting && !consoleOpen && !vmTunerOpen) {
                     touch.reloadQueued = false;
                     reloadTimer = def.reloadTime;
                     VmOnReload();
@@ -3793,7 +3983,7 @@ void main()
                 bool firing = ((IsMouseButtonDown(MOUSE_BUTTON_LEFT) && IsCursorHidden()) ||
                                  (touchMode && touch.fire)) &&
                               drivingVehicle < 0 &&
-                              localAlive && !chatting && !consoleOpen && reloadTimer <= 0.0f;
+                              localAlive && !chatting && !consoleOpen && !vmTunerOpen && reloadTimer <= 0.0f;
                 if (firing && fireCooldown <= 0.0f) {
                     if (localWeapon == WeaponId::Grenade) {
                         if (localGrenades > 0) {
@@ -4302,6 +4492,19 @@ void main()
             DrawBoxOriented(pc + Vec3{0, 0.13f, 0.05f}, spin, 0.3f, {0.06f, 0.07f, 0.42f},
                             Color{20, 22, 26, 255});
         }
+        // Health packs dropped on death (bobbing white kit + red cross).
+        for (const auto &kv : healthPickupsFx) {
+            const Vec3 &hpPos = kv.second;
+            float bob = std::sin(static_cast<float>(now) * 2.6f + static_cast<float>(kv.first)) * 0.06f;
+            Vec3 pc = hpPos + Vec3{0, 0.42f + bob, 0};
+            float spin = static_cast<float>(now) * 1.2f + static_cast<float>(kv.first % 7);
+            DrawCube(ToRay(hpPos + Vec3{0, 0.03f, 0}), 1.1f, 0.05f, 1.1f, Color{120, 230, 150, 90});
+            DrawBoxOriented(pc, spin, 0.0f, {0.44f, 0.28f, 0.44f}, Color{240, 244, 248, 255});
+            DrawBoxOriented(pc + Vec3{0, 0.16f, 0}, spin, 0.0f, {0.3f, 0.04f, 0.1f},
+                            Color{220, 50, 45, 255});
+            DrawBoxOriented(pc + Vec3{0, 0.16f, 0}, spin, 0.0f, {0.1f, 0.04f, 0.3f},
+                            Color{220, 50, 45, 255});
+        }
         // Grenades in flight (tumbling olive body).
         for (auto &kv : grenadesFx) {
             const GrenadeFx &g = kv.second;
@@ -4507,12 +4710,16 @@ void main()
             // FBX viewmodel (ufbx) when one is loaded for this weapon; the
             // box branches below remain the fallback. The muzzle-flash
             // block after the chain is shared by both paths.
-            FbxViewmodel &vm = viewmodels[static_cast<size_t>(localWeapon)];
+            const WeaponId drawWeapon = vmTunerOpen ? vmTunerWeapon : localWeapon;
+            FbxViewmodel &vm = viewmodels[static_cast<size_t>(drawWeapon)];
             bool usedFbx = false;
-            if (vm.ready) {
+            // Scoped sniper: hide the weapon entirely, scope UI only.
+            const bool scopedSniper = drawWeapon == WeaponId::Sniper &&
+                                      adsAmount > 0.6f && !vmTunerOpen;
+            if (vm.ready && !scopedSniper) {
                 usedFbx = true;
                 float extraYaw = 0.0f, extraPitch = 0.0f, extraRoll = 0.0f;
-                if (localWeapon == WeaponId::Knife && vm.player.swingAnim < 0 && swingTimer > 0.0f) {
+                if (drawWeapon == WeaponId::Knife && vm.player.swingAnim < 0 && swingTimer > 0.0f) {
                     // No swing animation in the pack: swing procedurally.
                     float swing = 1.0f - swingTimer / WeaponDefOf(WeaponId::Knife).fireInterval;
                     float chop = std::sin(swing * 3.14159f);
@@ -4520,14 +4727,22 @@ void main()
                     extraPitch = -chop * 0.4f;
                     extraRoll = chop * 0.9f;
                 }
-                Vec3 origin = gunBase + camRight * settings.vmOffsetX +
-                              camUp * settings.vmOffsetY + camFwd * settings.vmOffsetZ;
-                origin = origin * (1.0f - adsAmount) + (camPos + camFwd * 0.35f) * adsAmount;
-                FbxViewmodelTune tune;
-                tune.yawDeg = settings.vmYawDeg;
-                tune.pitchDeg = settings.vmPitchDeg;
-                tune.rollDeg = settings.vmRollDeg;
-                tune.scale = settings.vmScale;
+                Vec3 origin = gunBase + camRight * settings.vmOffX[static_cast<size_t>(drawWeapon)] +
+                              camUp * settings.vmOffY[static_cast<size_t>(drawWeapon)] +
+                              camFwd * settings.vmOffZ[static_cast<size_t>(drawWeapon)];
+                if (!vmTunerOpen)
+                    origin = origin * (1.0f - adsAmount) + (camPos + camFwd * 0.35f) * adsAmount;
+                FbxViewmodelTune tune = VmTuneFor(drawWeapon);
+                if (vmTunerOpen) {
+                    // Centered, orbiting preview of the weapon being tuned.
+                    const size_t di = static_cast<size_t>(drawWeapon);
+                    origin = camPos + camFwd * tunerDist +
+                             camRight * settings.vmOffX[di] + camUp * settings.vmOffY[di] +
+                             camFwd * settings.vmOffZ[di];
+                    tune.scale *= 1.6f;
+                    extraYaw += tunerOrbitYaw;
+                    extraPitch += tunerOrbitPitch;
+                }
                 Matrix placement = FbxViewmodelPlacement(ToRay(origin), ToRay(camRight),
                                                          ToRay(camUp), ToRay(-camFwd), tune,
                                                          extraYaw, extraPitch, extraRoll);
@@ -4542,9 +4757,11 @@ void main()
                 vm.UpdatePose(state == AppState::InGame ? dt : 0.0f);
                 vm.Draw(placement);
             }
-            if (usedFbx) {
+            if (scopedSniper) {
+                // Scoped in: weapon hidden, scope overlay only (drawn below).
+            } else if (usedFbx) {
                 // FBX model drawn above; boxes skipped.
-            } else if (localWeapon == WeaponId::Knife) {
+            } else if (drawWeapon == WeaponId::Knife) {
                 float swing = swingTimer > 0.0f
                                   ? 1.0f - swingTimer / WeaponDefOf(WeaponId::Knife).fireInterval
                                   : 0.0f;
@@ -4555,7 +4772,7 @@ void main()
                                 {0.035f, 0.09f, 0.95f}, Color{205, 212, 224, 255});
                 DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.05f, 0.06f, 0.22f},
                                 Color{70, 50, 40, 255});
-            } else if (localWeapon == WeaponId::Sniper) {
+            } else if (drawWeapon == WeaponId::Sniper) {
                 DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.09f, 0.13f, 1.15f}, gunCol);
                 Vec3 barrelC = gunBase + camFwd * 0.72f + camUp * 0.02f;
                 DrawBoxOriented(barrelC, localBody.yaw, pitch, {0.04f, 0.04f, 0.3f}, accent);
@@ -4564,7 +4781,7 @@ void main()
                                 Color{24, 26, 30, 255});
                 Vec3 magC = gunBase - camFwd * 0.04f - camUp * 0.14f;
                 DrawBoxOriented(magC, localBody.yaw, pitch + 0.18f, {0.055f, 0.2f, 0.09f}, accent);
-            } else if (localWeapon == WeaponId::Grenade) {
+            } else if (drawWeapon == WeaponId::Grenade) {
                 float wind = swingTimer > 0.0f
                                  ? std::sin((1.0f - swingTimer / WeaponDefOf(WeaponId::Grenade).fireInterval) *
                                             3.14159f)
@@ -4574,7 +4791,7 @@ void main()
                                 Color{66, 76, 54, 255});
                 Vec3 pinC = handG + camUp * 0.09f;
                 DrawBoxOriented(pinC, localBody.yaw, pitch, {0.02f, 0.05f, 0.02f}, accent);
-            } else if (localWeapon == WeaponId::Pistol) {
+            } else if (drawWeapon == WeaponId::Pistol) {
                 DrawBoxOriented(gunBase, localBody.yaw, pitch, {0.075f, 0.14f, 0.4f}, gunCol);
                 Vec3 barrelC = gunBase + camFwd * 0.26f + camUp * 0.03f;
                 DrawBoxOriented(barrelC, localBody.yaw, pitch, {0.04f, 0.05f, 0.18f}, accent);
@@ -4591,8 +4808,8 @@ void main()
                 DrawBoxOriented(sightC, localBody.yaw, pitch, {0.03f, 0.07f, 0.05f},
                                 Color{220, 70, 60, 255});
             }
-            if (muzzleTimer > 0.0f) {
-                Vec3 tip = gunBase + camFwd * (localWeapon == WeaponId::Sniper ? 0.85f : 0.55f);
+            if (muzzleTimer > 0.0f && !scopedSniper) {
+                Vec3 tip = gunBase + camFwd * (drawWeapon == WeaponId::Sniper ? 0.85f : 0.55f);
                 float s = 0.16f + static_cast<float>(rand() % 100) / 500.0f;
                 DrawBoxOriented(tip, localBody.yaw, localBody.pitch, {0.05f, s * 1.6f, 0.1f},
                                 Color{255, 195, 90, 255});
@@ -4810,6 +5027,103 @@ void main()
                                  {tip.x + perp.x * 7.0f, tip.y + perp.y * 7.0f},
                                  {tip.x - perp.x * 7.0f, tip.y - perp.y * 7.0f}, dc);
                 }
+            }
+
+            // Viewmodel tuner panel (console `vmtune`).
+            if (vmTunerOpen) {
+                const size_t ti = static_cast<size_t>(vmTunerWeapon);
+                const float pw = 330.0f, px = sw - pw - 18.0f, py = 60.0f, ph = 512.0f;
+                Vector2 mp = GetMousePosition();
+                DrawRectangle(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
+                              static_cast<int>(ph), Color{12, 14, 18, 232});
+                DrawRectangleLines(static_cast<int>(px), static_cast<int>(py), static_cast<int>(pw),
+                                   static_cast<int>(ph), Color{120, 130, 150, 255});
+                DrawText("VIEWMODEL TUNER", static_cast<int>(px + 14), static_cast<int>(py + 10), 22,
+                         Color{240, 200, 90, 255});
+                const char *wnames[5] = {"M4", "PISTOL", "KNIFE", "SNIPER", "GRENADE"};
+                for (int i = 0; i < 5; i++) {
+                    float bx = px + 12.0f + i * 63.0f;
+                    bool active = static_cast<int>(vmTunerWeapon) == i;
+                    DrawRectangle(static_cast<int>(bx), static_cast<int>(py + 42), 58, 24,
+                                  active ? Color{205, 155, 65, 240} : Color{34, 40, 52, 230});
+                    int tw = MeasureText(wnames[i], 13);
+                    DrawText(wnames[i], static_cast<int>(bx + (58 - tw) * 0.5f),
+                             static_cast<int>(py + 47), 13,
+                             active ? Color{25, 20, 10, 255} : Color{200, 210, 225, 255});
+                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+                        CheckCollisionPointRec(mp, {bx, py + 42, 58, 24})) {
+                        vmTunerWeapon = static_cast<WeaponId>(i);
+                        FbxViewmodel &tvm = viewmodels[static_cast<size_t>(i)];
+                        if (tvm.ready) tvm.player.TriggerEquip(tvm.model);
+                    }
+                }
+                {
+                    FbxViewmodel &tvm = viewmodels[ti];
+                    std::string st = tvm.ready ? ("FBX: " + tvm.path) : "box preview (no FBX loaded)";
+                    while (!st.empty() && MeasureText(st.c_str(), 13) > static_cast<int>(pw) - 24)
+                        st.pop_back();
+                    DrawText(st.c_str(), static_cast<int>(px + 12), static_cast<int>(py + 74), 13,
+                             tvm.ready ? Color{150, 220, 160, 255} : Color{245, 190, 110, 255});
+                }
+                auto tunerSlider = [&](const char *label, float &v, float lo, float hi, float y,
+                                       const char *fmt) {
+                    DrawText(label, static_cast<int>(px + 12), static_cast<int>(y), 15,
+                             Color{230, 236, 245, 255});
+                    const float sx = px + 12.0f, swd = pw - 116.0f, sy = y + 19.0f;
+                    DrawRectangle(static_cast<int>(sx), static_cast<int>(sy), static_cast<int>(swd), 12,
+                                  Color{40, 44, 54, 255});
+                    float f = (v - lo) / (hi - lo);
+                    DrawRectangle(static_cast<int>(sx), static_cast<int>(sy),
+                                  static_cast<int>(swd * f), 12, Color{205, 155, 65, 255});
+                    if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) &&
+                        CheckCollisionPointRec(mp, {sx, sy - 3, swd, 18})) {
+                        float nf = (mp.x - sx) / swd;
+                        v = lo + std::max(0.0f, std::min(1.0f, nf)) * (hi - lo);
+                        settings.Save();
+                    }
+                    char buf[48];
+                    std::snprintf(buf, sizeof(buf), fmt, v);
+                    DrawText(buf, static_cast<int>(sx + swd + 8), static_cast<int>(y + 1), 15,
+                             Color{200, 210, 225, 255});
+                };
+                const float sy0 = py + 96.0f;
+                tunerSlider("Offset X (right)", settings.vmOffX[ti], -2.0f, 2.0f, sy0, "%.2f");
+                tunerSlider("Offset Y (up)", settings.vmOffY[ti], -2.0f, 2.0f, sy0 + 48, "%.2f");
+                tunerSlider("Offset Z (forward)", settings.vmOffZ[ti], -2.0f, 2.0f, sy0 + 96, "%.2f");
+                tunerSlider("Yaw deg", settings.vmYaw[ti], -360.0f, 360.0f, sy0 + 144, "%.0f");
+                tunerSlider("Pitch deg", settings.vmPitch[ti], -360.0f, 360.0f, sy0 + 192, "%.0f");
+                tunerSlider("Roll deg", settings.vmRoll[ti], -360.0f, 360.0f, sy0 + 240, "%.0f");
+                tunerSlider("Scale", settings.vmScale[ti], 0.05f, 5.0f, sy0 + 288, "%.2f");
+                auto panelButton = [&](const char *label, float bx, float by, float bw2) -> bool {
+                    bool hov = CheckCollisionPointRec(mp, {bx, by, bw2, 30});
+                    DrawRectangle(static_cast<int>(bx), static_cast<int>(by), static_cast<int>(bw2), 30,
+                                  hov ? Color{70, 60, 35, 255} : Color{34, 40, 52, 255});
+                    int tw = MeasureText(label, 15);
+                    DrawText(label, static_cast<int>(bx + (bw2 - tw) * 0.5f),
+                             static_cast<int>(by + 7), 15, Color{235, 240, 248, 255});
+                    return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+                };
+                if (panelButton("Reset weapon", px + 12, py + ph - 46, 120)) {
+                    settings.vmOffX[ti] = settings.vmOffY[ti] = settings.vmOffZ[ti] = 0.0f;
+                    settings.vmYaw[ti] = settings.vmPitch[ti] = settings.vmRoll[ti] = 0.0f;
+                    settings.vmScale[ti] = 1.0f;
+                    settings.Save();
+                }
+                if (panelButton("Reset all", px + 142, py + ph - 46, 100)) {
+                    for (int i = 0; i < 5; i++) {
+                        settings.vmOffX[i] = settings.vmOffY[i] = settings.vmOffZ[i] = 0.0f;
+                        settings.vmYaw[i] = settings.vmPitch[i] = settings.vmRoll[i] = 0.0f;
+                        settings.vmScale[i] = 1.0f;
+                    }
+                    settings.Save();
+                }
+                if (panelButton("Done", px + pw - 78, py + ph - 46, 66)) CloseVmTuner();
+                DrawText("Drag: orbit   Wheel: zoom   1-5/Tab: weapon",
+                         18, static_cast<int>(sh - 118), 15, Color{220, 228, 240, 230});
+                DrawText("Arrows/WASD: offset   R/F: pitch   T/G: yaw   Z/X: roll   +/-: scale (Shift = fast)",
+                         18, static_cast<int>(sh - 96), 15, Color{220, 228, 240, 230});
+                DrawText("Esc or Done: save + close",
+                         18, static_cast<int>(sh - 74), 15, Color{220, 228, 240, 230});
             }
 
             // Compass.

@@ -33,13 +33,16 @@ struct Settings {
     std::string viewmodelKnife;
     std::string viewmodelSniper;
     std::string viewmodelGrenade;
-    float vmOffsetX = 0.0f; // metres right
-    float vmOffsetY = 0.0f; // metres up
-    float vmOffsetZ = 0.0f; // metres forward
-    float vmYawDeg = 0.0f;
-    float vmPitchDeg = 0.0f;
-    float vmRollDeg = 0.0f;
-    float vmScale = 1.0f;
+    // Per-weapon placement tune (index = WeaponId: m4/pistol/knife/sniper/
+    // grenade). Legacy global vm_offset_*/vm_yaw/... keys still load and
+    // apply to every weapon; per-weapon vm_<name>_x/... keys override.
+    float vmOffX[5] = {};
+    float vmOffY[5] = {};
+    float vmOffZ[5] = {};
+    float vmYaw[5] = {};
+    float vmPitch[5] = {};
+    float vmRoll[5] = {};
+    float vmScale[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 
     bool Load(const std::string &path = "save.cfg");
     bool Save(const std::string &path = "save.cfg") const;
