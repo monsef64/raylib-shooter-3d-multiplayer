@@ -72,6 +72,11 @@ inline constexpr float kGrenadeMaxDamage = 95.0f;    // at point blank
 inline constexpr int kGrenadesOnSpawn = 3;           // carried after every (re)spawn
 inline constexpr float kGrenadeFireGateSeconds = 0.45f; // host anti-spam gate
 
+// Health packs drop where a player/bot died: walk over one to heal.
+inline constexpr int kHealthPackHeal = 50;              // HP restored (capped at 100)
+inline constexpr double kHealthPackLifetimeSeconds = 25.0; // despawn delay
+inline constexpr int kMaxHealthPacks = 64;              // oldest dropped when exceeded
+
 // The sniper pickup sits in the middle of the central platform (top y = 1.5):
 // first living player to touch it gets the sniper; it respawns 20 s later.
 inline const Vec3 kSniperPickupPos{0.0f, 1.5f, 0.0f};

@@ -43,6 +43,7 @@ enum class Pkt : uint8_t {
                      //                  lean s8, vehThr s8, vehSteer s8 (60 Hz, x2 redundant)
     VehicleSync = 21, // host -> all   : id u8, pos vec3, yaw f32, speed f32, driverId u32
     VehicleAction = 22, // client -> host: action u8 (0 enter / 1 exit), vehicleId u8
+    HealthPickup = 23,  // host -> all    : action u8 (0 spawn / 1 taken), id u32, pos vec3
 };
 
 inline constexpr uint8_t kStateGrounded = 1 << 0;
@@ -120,6 +121,7 @@ std::vector<uint8_t> MakeInput(uint32_t seq, float yaw, float pitch, float wishX
 std::vector<uint8_t> MakeVehicleSync(uint8_t id, const rc::Vec3 &pos, float yaw, float speed,
                                      uint32_t driverId);
 std::vector<uint8_t> MakeVehicleAction(uint8_t action, uint8_t vehicleId);
+std::vector<uint8_t> MakeHealthPickup(uint8_t action, uint32_t id, const rc::Vec3 &pos);
 
 // ---- Parsed views -------------------------------------------------------------
 struct PlayerStateMsg {
@@ -142,6 +144,7 @@ struct VehicleSyncMsg {
     uint32_t driverId = 0;
 };
 struct VehicleActionMsg { uint8_t action = 0, vehicleId = 0; };
+struct HealthPickupMsg { uint8_t action = 0; uint32_t id = 0; rc::Vec3 pos; };
 struct ShotMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 origin, dir; uint8_t weapon = 0; };
 struct TracerMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 from, to; bool hitPlayer = false; };
 struct DamageMsg { uint32_t victimId = 0, attackerId = 0, damage = 0, victimHealth = 0, seq = 0; };
@@ -162,6 +165,7 @@ bool ParseRespawn(const std::vector<uint8_t> &data, RespawnMsg &out);
 bool ParseInput(const std::vector<uint8_t> &data, NetInputMsg &out);
 bool ParseVehicleSync(const std::vector<uint8_t> &data, VehicleSyncMsg &out);
 bool ParseVehicleAction(const std::vector<uint8_t> &data, VehicleActionMsg &out);
+bool ParseHealthPickup(const std::vector<uint8_t> &data, HealthPickupMsg &out);
 bool ParseHealthSync(const std::vector<uint8_t> &data, HealthSyncMsg &out);
 bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out);
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out);

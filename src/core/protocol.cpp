@@ -180,6 +180,13 @@ std::vector<uint8_t> MakeVehicleAction(uint8_t action, uint8_t vehicleId) {
     w.U8(vehicleId);
     return w.data;
 }
+std::vector<uint8_t> MakeHealthPickup(uint8_t action, uint32_t id, const rc::Vec3 &pos) {
+    Writer w = Begin(Pkt::HealthPickup);
+    w.U8(action);
+    w.U32(id);
+    w.Vec3(pos);
+    return w.data;
+}
 std::vector<uint8_t> MakeHealthSync(uint32_t id, const std::string &name, uint32_t health,
                                     uint32_t kills, uint32_t deaths, bool alive) {
     Writer w = Begin(Pkt::HealthSync);
@@ -367,6 +374,15 @@ bool ParseVehicleAction(const std::vector<uint8_t> &data, VehicleActionMsg &out)
     r.U8();
     out.action = r.U8();
     out.vehicleId = r.U8();
+    return r.ok;
+}
+bool ParseHealthPickup(const std::vector<uint8_t> &data, HealthPickupMsg &out) {
+    if (!HeaderOk(data, Pkt::HealthPickup)) return false;
+    Reader r(data.data(), data.size());
+    r.U8();
+    out.action = r.U8();
+    out.id = r.U32();
+    out.pos = r.Vec();
     return r.ok;
 }
 

@@ -46,13 +46,26 @@ bool Settings::Load(const std::string &path) {
             else if (key == "viewmodel_knife" || key == "viewmodel_katana") viewmodelKnife = val;
             else if (key == "viewmodel_sniper" || key == "viewmodel_rpg") viewmodelSniper = val;
             else if (key == "viewmodel_grenade") viewmodelGrenade = val;
-            else if (key == "vm_offset_x") vmOffsetX = std::stof(val);
-            else if (key == "vm_offset_y") vmOffsetY = std::stof(val);
-            else if (key == "vm_offset_z") vmOffsetZ = std::stof(val);
-            else if (key == "vm_yaw") vmYawDeg = std::stof(val);
-            else if (key == "vm_pitch") vmPitchDeg = std::stof(val);
-            else if (key == "vm_roll") vmRollDeg = std::stof(val);
-            else if (key == "vm_scale") vmScale = std::stof(val);
+            else if (key == "vm_offset_x") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmOffX[i] = v; }
+            else if (key == "vm_offset_y") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmOffY[i] = v; }
+            else if (key == "vm_offset_z") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmOffZ[i] = v; }
+            else if (key == "vm_yaw") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmYaw[i] = v; }
+            else if (key == "vm_pitch") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmPitch[i] = v; }
+            else if (key == "vm_roll") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmRoll[i] = v; }
+            else if (key == "vm_scale") { float v = std::stof(val); for (int i = 0; i < 5; i++) vmScale[i] = v; }
+            else if (key.rfind("vm_", 0) == 0) {
+                static const char *kNames[5] = {"m4", "pistol", "knife", "sniper", "grenade"};
+                for (int i = 0; i < 5; i++) {
+                    std::string p = std::string("vm_") + kNames[i] + "_";
+                    if (key == p + "x") vmOffX[i] = std::stof(val);
+                    else if (key == p + "y") vmOffY[i] = std::stof(val);
+                    else if (key == p + "z") vmOffZ[i] = std::stof(val);
+                    else if (key == p + "yaw") vmYaw[i] = std::stof(val);
+                    else if (key == p + "pitch") vmPitch[i] = std::stof(val);
+                    else if (key == p + "roll") vmRoll[i] = std::stof(val);
+                    else if (key == p + "scale") vmScale[i] = std::stof(val);
+                }
+            }
             else if (key == "show_minimap") showMinimap = (val == "1" || val == "true");
             else if (key == "realistic_graphics") realisticGraphics = (val == "1" || val == "true");
         } catch (...) {
@@ -73,14 +86,16 @@ bool Settings::Load(const std::string &path) {
     leanRightKey = clampKey(leanRightKey);
     interactKey = clampKey(interactKey);
     auto clampVmOffset = [](float v) { return std::max(-2.0f, std::min(2.0f, v)); };
-    vmOffsetX = clampVmOffset(vmOffsetX);
-    vmOffsetY = clampVmOffset(vmOffsetY);
-    vmOffsetZ = clampVmOffset(vmOffsetZ);
     auto clampVmAngle = [](float v) { return std::max(-360.0f, std::min(360.0f, v)); };
-    vmYawDeg = clampVmAngle(vmYawDeg);
-    vmPitchDeg = clampVmAngle(vmPitchDeg);
-    vmRollDeg = clampVmAngle(vmRollDeg);
-    vmScale = std::max(0.01f, std::min(10.0f, vmScale));
+    for (int i = 0; i < 5; i++) {
+        vmOffX[i] = clampVmOffset(vmOffX[i]);
+        vmOffY[i] = clampVmOffset(vmOffY[i]);
+        vmOffZ[i] = clampVmOffset(vmOffZ[i]);
+        vmYaw[i] = clampVmAngle(vmYaw[i]);
+        vmPitch[i] = clampVmAngle(vmPitch[i]);
+        vmRoll[i] = clampVmAngle(vmRoll[i]);
+        vmScale[i] = std::max(0.01f, std::min(10.0f, vmScale[i]));
+    }
     return true;
 }
 
@@ -108,13 +123,19 @@ bool Settings::Save(const std::string &path) const {
     out << "viewmodel_knife=" << viewmodelKnife << "\n";
     out << "viewmodel_sniper=" << viewmodelSniper << "\n";
     out << "viewmodel_grenade=" << viewmodelGrenade << "\n";
-    out << "vm_offset_x=" << vmOffsetX << "\n";
-    out << "vm_offset_y=" << vmOffsetY << "\n";
-    out << "vm_offset_z=" << vmOffsetZ << "\n";
-    out << "vm_yaw=" << vmYawDeg << "\n";
-    out << "vm_pitch=" << vmPitchDeg << "\n";
-    out << "vm_roll=" << vmRollDeg << "\n";
-    out << "vm_scale=" << vmScale << "\n";
+    {
+        static const char *kNames[5] = {"m4", "pistol", "knife", "sniper", "grenade"};
+        for (int i = 0; i < 5; i++) {
+            std::string p = std::string("vm_") + kNames[i] + "_";
+            out << p << "x=" << vmOffX[i] << "\n";
+            out << p << "y=" << vmOffY[i] << "\n";
+            out << p << "z=" << vmOffZ[i] << "\n";
+            out << p << "yaw=" << vmYaw[i] << "\n";
+            out << p << "pitch=" << vmPitch[i] << "\n";
+            out << p << "roll=" << vmRoll[i] << "\n";
+            out << p << "scale=" << vmScale[i] << "\n";
+        }
+    }
     out << "show_minimap=" << (showMinimap ? 1 : 0) << "\n";
     out << "realistic_graphics=" << (realisticGraphics ? 1 : 0) << "\n";
     return true;
