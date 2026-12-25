@@ -126,7 +126,7 @@ offline mode with bots so it is always immediately playable.
 | `Tab` (hold) | Scoreboard |
 | `Esc` | Pause / menu |
 | `` ` `` (backtick) | Developer console — type `help` for cheats |
-| ``vmtune`` (console) | Viewmodel tuner: position FBX weapons with sliders/keys |
+| ``vmtune`` / ``vm_setanim`` (console) | Viewmodel tuner windows + per-action animation overrides |
 
 CLI helpers: `./blockyard3d --offline [--bots N]`, `--host`, `--connect 192.168.1.5[:7777]`,
 `--name <name>`.
@@ -200,13 +200,25 @@ vm_scale 1.2                           uniform scale
 vm_reset                               reset the current weapon's tune
 ```
 
-**Viewmodel tuner:** run ``vmtune`` (optionally `vmtune sniper`) to open an
-interactive positioner — the weapon model previews big in the centre of the
-screen (drag to orbit it, wheel to zoom) with sliders for offset X/Y/Z, yaw,
-pitch, roll and scale, per weapon. Keyboard: `1`-`5`/`Tab` switch weapon,
-arrows/WASD offset, `R`/`F` pitch, `T`/`G` yaw, `Z`/`X` roll, `+`/`-` scale
-(hold `Shift` for coarse steps). `Esc` or **Done** saves and closes; tuning
-is stored per weapon in `save.cfg` (the old global `vm_*` keys still load).
+**Viewmodel tuner:** run ``vmtune`` (optionally `vmtune sniper`) to open the
+in-game tuner. The weapon previews **from your player camera**, in exactly the
+first-person position it has in gameplay (drag on it to orbit in place, wheel
+to pull it toward/away from the camera). Placement is edited with sliders
+(offset X/Y/Z, yaw, pitch, roll, scale, per weapon, autosaved) and keys:
+`1`-`5`/`Tab` switch weapon, arrows/WASD offset, `R`/`F` pitch, `T`/`G` yaw,
+`Z`/`X` roll, `+`/`-` scale (hold `Shift` for coarse steps). `Esc` or **Done**
+saves and closes; tuning is stored per weapon in `save.cfg` (the old global
+`vm_*` keys still load). Two **floating windows** — drag the title bars to move
+them, `-`/`+` folds them:
+
+- **VIEWMODEL TUNING**: the placement sliders for the selected weapon.
+- **ANIMATIONS**: choose which FBX animation stack plays for each action
+  (idle, shoot, ADS, ADS fire, reload, draw, holster, melee, throw, walk,
+  run, jump) with `< >`. The first position per row is auto-detect; a green
+  name is your saved override (grey shows the auto-detected pick). Overrides
+  persist as `vm_anim_<weapon>_<action>=<stack name>` in `save.cfg` and can
+  also be set from the console with ``vm_setanim <action> <stack|auto>`` for
+  the held weapon — handy when auto-detection picks the wrong clip.
 
 `loadviewmodel` paths (and all `vm_*` tuning) persist in `save.cfg`, so a
 pack outside the repo folder works too. Use the tune commands when a model

@@ -492,6 +492,42 @@ static void TestSettings() {
     CHECK_NEAR(loaded.vmRoll[2], 33.0f, 1e-4f);
     CHECK_NEAR(loaded.vmScale[0], 1.0f, 1e-4f); // untouched weapons keep defaults
     CHECK(Settings().vmScale[0] == 1.0f && Settings().viewmodelM4.empty());
+    CHECK(s.vmAnim[0][0].empty() && s.vmAnim[4][11].empty()); // no overrides by default
+    {
+        Settings a;
+        a.vmAnim[0][0] = "WeaponIdle";
+        a.vmAnim[0][1] = "Fire Rifle";
+        a.vmAnim[2][7] = "Knife Attack";
+        a.vmAnim[4][8] = "Throw Grenade";
+        a.vmAnim[1][9] = "Pistol Walk";
+        CHECK(a.Save(path));
+        Settings b;
+        CHECK(b.Load(path));
+        CHECK(b.vmAnim[0][0] == "WeaponIdle");
+        CHECK(b.vmAnim[0][1] == "Fire Rifle");
+        CHECK(b.vmAnim[2][7] == "Knife Attack");
+        CHECK(b.vmAnim[4][8] == "Throw Grenade");
+        CHECK(b.vmAnim[1][9] == "Pistol Walk");
+        CHECK(b.vmAnim[0][2].empty() && b.vmAnim[3][11].empty());
+    }
+    {
+        std::ofstream out("core_test_vmanim.cfg");
+        out << "vm_offset_x=0.55\n"
+               "vm_anim_m4_idle=Custom Idle\n"
+               "vm_anim_knife_melee=Knife Stab\n"
+               "vm_sniper_roll=-9\n";
+        out.close();
+    }
+    {
+        Settings b;
+        CHECK(b.Load("core_test_vmanim.cfg"));
+        CHECK_NEAR(b.vmOffX[0], 0.55f, 1e-4f); // legacy + vm_anim keys coexist
+        CHECK(b.vmAnim[0][0] == "Custom Idle");
+        CHECK(b.vmAnim[2][7] == "Knife Stab");
+        CHECK(b.vmRoll[3] == -9.0f);
+        CHECK(b.vmAnim[0][1].empty());
+        std::remove("core_test_vmanim.cfg");
+    }
     std::remove(path);
 
     // Out-of-range values are clamped on load.
@@ -588,6 +624,22 @@ static void TestFbxModels() {
     CHECK(ClassifyFbxAnim("Knife") == FbxAnimKind::Swing);
     CHECK(ClassifyFbxAnim("Take 001") == FbxAnimKind::None);
     CHECK(ClassifyFbxAnim("Wiggle") == FbxAnimKind::None);
+
+    {
+        FbxModel one, two;
+        one.animations.push_back(FbxAnimation{"Knife Idle", 0.0, 1.0, 30.0f, 30, {}});
+        one.animations.push_back(FbxAnimation{"Knife Walk", 0.0, 1.0, 30.0f, 30, {}});
+        one.animations.push_back(FbxAnimation{"Knife Walk Fast", 0.0, 1.0, 30.0f, 30, {}});
+        CHECK(FbxFindAnimationByName(one, "Knife Idle") == 0);
+        CHECK(FbxFindAnimationByName(one, "KNIFE IDLE") == 0);
+        CHECK(FbxFindAnimationByName(one, "idle") == 0);          // unique substring
+        CHECK(FbxFindAnimationByName(one, "walk") == -1);          // ambiguous
+        CHECK(FbxFindAnimationByName(one, "nope") == -1);
+        CHECK(FbxFindAnimationByName(one, "") == -1);
+        two.animations.push_back(FbxAnimation{"Walk", 0.0, 1.0, 30.0f, 30, {}});
+        CHECK(FbxFindAnimation(one, FbxAnimKind::Idle) == 0);
+        CHECK(FbxFindAnimation(one, FbxAnimKind::Walk) == 1);
+    }
 
     std::string fixDir = BLOCKYARD_FBX_FIXTURES;
 

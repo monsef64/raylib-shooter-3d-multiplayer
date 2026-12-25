@@ -203,6 +203,21 @@ FbxAnimKind ClassifyFbxAnim(const std::string &name) {
     return FbxAnimKind::None;
 }
 
+int FbxFindAnimationByName(const FbxModel &model, const std::string &name) {
+    if (name.empty()) return -1;
+    const std::string want = LowerAscii(name);
+    for (size_t i = 0; i < model.animations.size(); i++)
+        if (LowerAscii(model.animations[i].name) == want) return static_cast<int>(i);
+    int found = -1, count = 0;
+    for (size_t i = 0; i < model.animations.size(); i++) {
+        if (LowerAscii(model.animations[i].name).find(want) != std::string::npos) {
+            found = static_cast<int>(i);
+            count++;
+        }
+    }
+    return count == 1 ? found : -1;
+}
+
 int FbxFindAnimation(const FbxModel &model, FbxAnimKind kind) {
     if (kind == FbxAnimKind::Idle) {
         // Several stacks may classify as idle ("Knife_Idle", "Idle_ADS"...):
