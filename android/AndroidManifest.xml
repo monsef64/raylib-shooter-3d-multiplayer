@@ -2,18 +2,23 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.blockyard3d.game">
 
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- minSdk 21 (Android 5.0): broad device support. The .so libraries are
+         stored uncompressed and 16 KB page-aligned (see build_android.sh),
+         so extractNativeLibs=false allows direct memory mapping. -->
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35" />
 
     <!-- LAN discovery only; the Android build runs offline with bots. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
 
     <application
         android:label="Blockyard 3D"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:largeHeap="true"
+        android:extractNativeLibs="false">
 
         <activity
             android:name="android.app.NativeActivity"
