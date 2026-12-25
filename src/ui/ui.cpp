@@ -82,6 +82,10 @@ bool DrawCommonSettings(float x, float y, float w, Settings &settings) {
     GuiCheckBox({x, y + 220, 20, 20}, "Light shafts", &settings.lightShafts);
     if (settings.lightShafts != lsBefore) changed = true;
 
+    bool vsBefore = settings.vsync;
+    GuiCheckBox({x, y + 248, 20, 20}, "VSync (restart to apply)", &settings.vsync);
+    if (settings.vsync != vsBefore) changed = true;
+
     return changed;
 }
 
@@ -163,7 +167,7 @@ bool DrawKeybinds(float x, float y, float w, Settings &settings) {
     const float colW = w * 0.5f;
     for (int i = 0; i < 7; i++) {
         float cx = x + (i % 2 == 0 ? 0.0f : colW);
-        float cy = y + (i / 2) * 28.0f;
+        float cy = y + (i / 2) * 24.0f;
         GuiLabel({cx, cy + 2, colW - 118.0f, 22}, rows[static_cast<size_t>(i)].label);
         char buf[40];
         if (captureTarget == rows[static_cast<size_t>(i)].key)
@@ -172,13 +176,13 @@ bool DrawKeybinds(float x, float y, float w, Settings &settings) {
             std::snprintf(buf, sizeof(buf), "(none)");
         else
             std::snprintf(buf, sizeof(buf), "%s", KeyNameOf(*rows[static_cast<size_t>(i)].key));
-        if (GuiButton({cx + colW - 112.0f, cy, 108, 24}, buf)) {
+        if (GuiButton({cx + colW - 112.0f, cy, 108, 22}, buf)) {
             captureTarget = (captureTarget == rows[static_cast<size_t>(i)].key)
                                 ? nullptr : rows[static_cast<size_t>(i)].key;
         }
     }
-    float ry = y + 4 * 28.0f;
-    if (GuiButton({x, ry, 150, 24}, "Reset keys")) {
+    float ry = y + 4 * 24.0f;
+    if (GuiButton({x, ry, 150, 22}, "Reset keys")) {
         for (auto &r : rows)
             if (*r.key != r.def) { *r.key = r.def; changed = true; }
         captureTarget = nullptr;
@@ -423,25 +427,25 @@ MenuActions DrawMenuScreen(MenuState &state, const MenuContext &ctx, Settings &s
             GuiLabel({x, y, w, 24}, "Servers are discovered through Steam lobbies (AppID 480).");
         }
     } else if (state.screen == MenuScreen::Settings) {
-        Rectangle panel = CenteredPanel(kPanelW, 612);
+        Rectangle panel = CenteredPanel(kPanelW, 700);
         GuiPanel(panel, "SETTINGS");
         float x = panel.x + 28;
         float w = panel.width - 56;
         float y = panel.y + 52;
         if (DrawCommonSettings(x, y, w, settings)) actions.settingsChanged = true;
-        GuiLabel({x, y + 258, w, 24}, "Map for games you host / play offline");
-        drawMapToggle(x, y + 282, w);
+        GuiLabel({x, y + 284, w, 24}, "Map for games you host / play offline");
+        drawMapToggle(x, y + 308, w);
         // Player name override (used instead of Steam persona when set).
-        GuiLabel({x, y + 330, w, 24}, "Player name (blank = Steam persona)");
+        GuiLabel({x, y + 356, w, 24}, "Player name (blank = Steam persona)");
         static char nameBuf[48] = {};
         static bool nameInit = false;
         if (!nameInit) {
             std::strncpy(nameBuf, settings.playerName.c_str(), sizeof(nameBuf) - 1);
             nameInit = true;
         }
-        DrawTextField(state, {x, y + 356, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
-        GuiLabel({x, y + 402, w, 24}, "Controls (click a key, then press a key; Esc cancels)");
-        if (DrawKeybinds(x, y + 428, w, settings)) actions.settingsChanged = true;
+        DrawTextField(state, {x, y + 382, w, 34}, nameBuf, sizeof(nameBuf), FIELD_PLAYER_NAME);
+        GuiLabel({x, y + 428, w, 24}, "Controls (click a key, then press a key; Esc cancels)");
+        if (DrawKeybinds(x, y + 454, w, settings)) actions.settingsChanged = true;
         if (std::strcmp(nameBuf, settings.playerName.c_str()) != 0) {
             settings.playerName = nameBuf;
             actions.settingsChanged = true;
