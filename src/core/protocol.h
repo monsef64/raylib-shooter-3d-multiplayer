@@ -44,6 +44,8 @@ enum class Pkt : uint8_t {
     VehicleSync = 21, // host -> all   : id u8, pos vec3, yaw f32, speed f32, driverId u32
     VehicleAction = 22, // client -> host: action u8 (0 enter / 1 exit), vehicleId u8
     HealthPickup = 23,  // host -> all    : action u8 (0 spawn / 1 taken), id u32, pos vec3
+    ArmorSync = 24,     // host -> all    : playerId u32, armor u8
+    ArmorPickup = 25,   // host -> all    : action u8 (0 spawn / 1 taken), id u32, pos vec3
 };
 
 inline constexpr uint8_t kStateGrounded = 1 << 0;
@@ -98,7 +100,7 @@ std::vector<uint8_t> MakeTracer(uint32_t shooterId, uint32_t seq, const rc::Vec3
 std::vector<uint8_t> MakeDamage(uint32_t victimId, uint32_t attackerId, uint32_t damage,
                                 uint32_t victimHealth, uint32_t seq);
 std::vector<uint8_t> MakeDeath(uint32_t victimId, uint32_t killerId, uint32_t victimDeaths,
-                               uint32_t killerKills);
+                               uint32_t killerKills, uint8_t weapon = 255);
 std::vector<uint8_t> MakeRespawn(uint32_t id, const rc::Vec3 &pos, uint32_t health,
                                    uint32_t ackSeq = 0);
 std::vector<uint8_t> MakeHealthSync(uint32_t id, const std::string &name, uint32_t health,
@@ -148,7 +150,12 @@ struct HealthPickupMsg { uint8_t action = 0; uint32_t id = 0; rc::Vec3 pos; };
 struct ShotMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 origin, dir; uint8_t weapon = 0; };
 struct TracerMsg { uint32_t shooterId = 0, seq = 0; rc::Vec3 from, to; bool hitPlayer = false; };
 struct DamageMsg { uint32_t victimId = 0, attackerId = 0, damage = 0, victimHealth = 0, seq = 0; };
-struct DeathMsg { uint32_t victimId = 0, killerId = 0, victimDeaths = 0, killerKills = 0; };
+struct DeathMsg {
+    uint32_t victimId = 0, killerId = 0, victimDeaths = 0, killerKills = 0;
+    uint8_t weapon = 255; // WeaponId of the killing blow, 255 = world/none
+};
+struct ArmorMsg { uint32_t id = 0; uint8_t armor = 0; };
+struct ArmorPickupMsg { uint8_t action = 0; uint32_t id = 0; rc::Vec3 pos; };
 struct RespawnMsg { uint32_t id = 0; rc::Vec3 pos; uint32_t health = 0; uint32_t ackSeq = 0; };
 struct HealthSyncMsg {
     uint32_t id = 0; std::string name; uint32_t health = 0, kills = 0, deaths = 0; bool alive = false;
@@ -166,6 +173,10 @@ bool ParseInput(const std::vector<uint8_t> &data, NetInputMsg &out);
 bool ParseVehicleSync(const std::vector<uint8_t> &data, VehicleSyncMsg &out);
 bool ParseVehicleAction(const std::vector<uint8_t> &data, VehicleActionMsg &out);
 bool ParseHealthPickup(const std::vector<uint8_t> &data, HealthPickupMsg &out);
+bool ParseArmorSync(const std::vector<uint8_t> &data, ArmorMsg &out);
+bool ParseArmorPickup(const std::vector<uint8_t> &data, ArmorPickupMsg &out);
+std::vector<uint8_t> MakeArmorSync(uint32_t id, uint8_t armor);
+std::vector<uint8_t> MakeArmorPickup(uint8_t action, uint32_t id, const rc::Vec3 &pos);
 bool ParseHealthSync(const std::vector<uint8_t> &data, HealthSyncMsg &out);
 bool ParseChat(const std::vector<uint8_t> &data, ChatMsg &out);
 bool ParseServerInfo(const std::vector<uint8_t> &data, ServerInfoMsg &out);

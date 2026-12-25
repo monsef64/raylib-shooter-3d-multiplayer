@@ -20,12 +20,18 @@ offline mode with bots so it is always immediately playable.
 - **Five weapons** — M4 carbine (full-auto, 30 rounds), pistol (12 rounds,
   harder hitting), knife (silent melee stab), a **sniper rifle** that spawns at
   the centre platform (5 rounds, huge damage, wild hip-fire — hold `RMB` to
-  scope in with a tight zoom; death drops it, it respawns at the centre after
-  20 s), and **grenades** (3 carried, click to throw: gravity, bounce, 2.5 s
+  scope in with a tight zoom — scoped shots get a gentle aim assist, near-zero
+  spread and a forgiving hitbox, so sniping feels fair; death drops it, it
+  respawns at the centre after 20 s), and **grenades** (3 carried, click to throw: gravity, bounce, 2.5 s
   fuse, splash damage + knockback — grenade jumping works). Everyone respawns
   with the M4, pistol, knife and 3 grenades. Switch with `1`–`5` or the wheel.
-  Kills drop a **health pack** (+50 HP) where the victim fell — grab it before
-  the enemy does (it despawns after 25 s).
+  Kills drop a **health pack** with a red crescent (hilal) emblem (+50 HP) on
+  the ground where the victim fell — grab it before the enemy does (it
+  despawns after 30 s). **Armor vests** (+100 armor, absorbs 65% of damage)
+  spawn at random spots on the map and respawn elsewhere 20 s after pickup.
+  The kill feed draws a small **weapon icon** between killer and victim.
+  Deaths topple into ragdoll-style corpses that sink away after 10 s, and
+  every soldier wears a helmet, plate carrier and goggles.
 - **Half-Life style movement** — Quake/HL air-accelerate + ground-friction skip:
   hold jump and strafe to bunny-hop and build speed past walk speed.
 - **Directional shadows** — real-time PCF shadow mapping (custom shader on the
@@ -219,6 +225,11 @@ them, `-`/`+` folds them:
   persist as `vm_anim_<weapon>_<action>=<stack name>` in `save.cfg` and can
   also be set from the console with ``vm_setanim <action> <stack|auto>`` for
   the held weapon — handy when auto-detection picks the wrong clip.
+  Action pacing follows the clips: reload, draw, melee swing, grenade throw
+  and the minimum shot interval take their length from the assigned FBX
+  animation (falling back to the weapon table when a pack lacks one).
+  ``vmdumpanim`` writes every stack's name and duration to ``anim_dump.txt``
+  for checking a pack's timings.
 
 `loadviewmodel` paths (and all `vm_*` tuning) persist in `save.cfg`, so a
 pack outside the repo folder works too. Use the tune commands when a model
@@ -229,6 +240,10 @@ every pack assumes a slightly different origin.
 
 - Third person uses generated articulated characters with generated
   weapon meshes in their hands (the FBX pack itself is first-person).
+- Material colours are read in linear space and converted for correct
+  display; a specular map is derived per part from the diffuse texture plus
+  the authored specular colour/PBR metalness, so weapons and hands get
+  proper highlights with realistic graphics on.
 - Top-4 bone influences per vertex; one skin deformer per mesh (the first);
   blend shapes and vertex-cache (`.fbxcache`) deformation are not evaluated.
 - Bring your own pack: only import FBX files you have the rights to use.

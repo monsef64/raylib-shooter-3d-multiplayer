@@ -255,6 +255,19 @@ static void TestProtocol() {
         DeathMsg d;
         CHECK(ParseDeath(MakeDeath(2, 5, 3, 7), d));
         CHECK(d.victimDeaths == 3 && d.killerKills == 7);
+        CHECK(d.weapon == 255); // legacy packet without the trailing byte
+        DeathMsg dw;
+        CHECK(ParseDeath(MakeDeath(2, 5, 3, 7, 3), dw));
+        CHECK(dw.weapon == 3); // sniper killing blow (killfeed icon)
+        ArmorMsg am;
+        CHECK(ParseArmorSync(MakeArmorSync(7, 100), am));
+        CHECK(am.id == 7 && am.armor == 100);
+        ArmorPickupMsg ap;
+        CHECK(ParseArmorPickup(MakeArmorPickup(0, 2, {5, 1.5f, -3}), ap));
+        CHECK(ap.action == 0 && ap.id == 2);
+        CHECK_NEAR(ap.pos.y, 1.5f, 1e-5f);
+        CHECK(ParseArmorPickup(MakeArmorPickup(1, 2, {5, 1.5f, -3}), ap));
+        CHECK(ap.action == 1);
         RespawnMsg r;
         CHECK(ParseRespawn(MakeRespawn(4, {10, 0, -10}, 100), r));
         CHECK(r.id == 4 && r.health == 100);
@@ -830,7 +843,11 @@ static void TestWeapons() {
     CHECK_NEAR(kSniperPickupPos.z, 0.0f, 1e-6f);
     CHECK(kSniperPickupRespawnSeconds >= 10.0f);
     CHECK(kHealthPackHeal == 50);
-    CHECK(kHealthPackLifetimeSeconds >= 10.0);
+    CHECK(kHealthPackLifetimeSeconds == 30.0); // kits despawn after 30 s
+    CHECK(kArmorMax == 100 && kArmorAbsorbFrac > 0.0f && kArmorAbsorbFrac < 1.0f);
+    CHECK(kArmorPickupCount >= 1 && kArmorPickupRespawnSeconds >= 5.0);
+    CHECK(WeaponDefOf(WeaponId::Sniper).baseSpread <= 0.0004f); // easier sniping
+    CHECK(WeaponDefOf(WeaponId::Sniper).adsSpreadScale < 0.2f);
     CHECK(kMaxHealthPacks > 0);
 }
 

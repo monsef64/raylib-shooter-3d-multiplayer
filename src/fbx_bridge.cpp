@@ -28,11 +28,68 @@ int PickLoopAnim(const FbxAnimPlayer &p) {
     return p.idleAnim;
 }
 
+// FBX material colours are stored linear-light; raylib colours are sRGB
+// bytes for display, so convert (authored mid-grey 0.18 linear would
+// otherwise render almost black — the classic "FBX looks too dark" bug).
+float LinToSrgb(float v) {
+    v = std::max(0.0f, std::min(1.0f, v));
+    return v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+}
+
 Color ColorFromDiffuse(const float diffuse[4]) {
     auto byte = [](float v) {
         return static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, v)) * 255.0f + 0.5f);
     };
-    return Color{byte(diffuse[0]), byte(diffuse[1]), byte(diffuse[2]), byte(diffuse[3])};
+    return Color{byte(LinToSrgb(diffuse[0])), byte(LinToSrgb(diffuse[1])),
+                 byte(LinToSrgb(diffuse[2])), byte(diffuse[3])};
+}
+
+// Build a specular map for one part: derived from the diffuse image when
+// there is one (bright painted areas and metals shine more), otherwise a
+// flat 4x4 tint from the authored FBX specular colour / PBR metalness.
+// The 0.12 floor keeps Phong packs that export a black specular colour
+// from going completely matte.
+Texture2D MakeSpecTexture(const Image *srcImg, const FbxPart &part) {
+    float tint[3];
+    for (int i = 0; i < 3; i++)
+        tint[i] = LinToSrgb(std::max(0.0f, std::min(1.0f, part.specular[i] * 1.35f + 0.12f)));
+    const bool hasSrc = srcImg && srcImg->data && srcImg->width > 0 && srcImg->height > 0;
+    const int w = hasSrc ? srcImg->width : 4;
+    const int h = hasSrc ? srcImg->height : 4;
+    Image spec{};
+    spec.width = w;
+    spec.height = h;
+    spec.mipmaps = 1;
+    spec.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    spec.data = RL_MALLOC(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    if (!spec.data) return Texture2D{};
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float level;
+            if (hasSrc) {
+                Color px = GetImageColor(*srcImg, x, y);
+                float lum = (0.2126f * px.r + 0.7152f * px.g + 0.0722f * px.b) / 255.0f;
+                level = 0.10f + lum * 0.55f + part.metallic * 0.50f;
+            } else {
+                level = 0.30f + part.metallic * 0.55f + part.shininess * 0.15f;
+            }
+            level = std::max(0.0f, std::min(1.0f, level)) *
+                    (1.0f - part.roughness * 0.35f);
+            uint8_t *dst = static_cast<uint8_t *>(spec.data) +
+                           (static_cast<size_t>(y) * static_cast<size_t>(w) + x) * 4;
+            dst[0] = static_cast<uint8_t>(tint[0] * level * 255.0f + 0.5f);
+            dst[1] = static_cast<uint8_t>(tint[1] * level * 255.0f + 0.5f);
+            dst[2] = static_cast<uint8_t>(tint[2] * level * 255.0f + 0.5f);
+            dst[3] = 255;
+        }
+    }
+    Texture2D tex = LoadTextureFromImage(spec);
+    UnloadImage(spec);
+    if (tex.id != 0) {
+        GenTextureMipmaps(&tex);
+        SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+    }
+    return tex;
 }
 
 } // namespace
@@ -225,22 +282,24 @@ bool BuildGpuParts(const FbxModel &model, bool dynamic, std::vector<FbxViewmodel
 
         // Load the diffuse texture once per part; only the first chunk's
         // material owns it (UnloadMaterial would free it per material).
+        // The decoded image is kept long enough to derive the specular map.
         Texture2D tex{};
+        Image srcImg{};
         if (!part.textureData.empty()) {
             std::string ext = part.textureExt.empty() ? ".png" : part.textureExt;
-            Image img = LoadImageFromMemory(ext.c_str(), part.textureData.data(),
-                                            static_cast<int>(part.textureData.size()));
-            if (img.data) {
-                tex = LoadTextureFromImage(img);
-                UnloadImage(img);
-            }
+            srcImg = LoadImageFromMemory(ext.c_str(), part.textureData.data(),
+                                         static_cast<int>(part.textureData.size()));
+            if (srcImg.data) tex = LoadTextureFromImage(srcImg);
         } else if (!part.texturePath.empty()) {
             tex = LoadTexture(part.texturePath.c_str());
+            if (tex.id != 0) srcImg = LoadImage(part.texturePath.c_str());
         }
         if (tex.id != 0) {
             GenTextureMipmaps(&tex);
             SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
         }
+        Texture2D specTex = MakeSpecTexture(srcImg.data ? &srcImg : nullptr, part);
+        if (srcImg.data) UnloadImage(srcImg);
 
         std::vector<Chunk> chunks;
         {
@@ -298,6 +357,7 @@ bool BuildGpuParts(const FbxModel &model, bool dynamic, std::vector<FbxViewmodel
                 RL_FREE(mesh.vertices); RL_FREE(mesh.normals);
                 RL_FREE(mesh.texcoords); RL_FREE(mesh.indices);
                 if (tex.id != 0 && ci == 0) UnloadTexture(tex);
+                if (specTex.id != 0) UnloadTexture(specTex);
                 error = "out of memory building mesh for '" + model.path + "'";
                 unloadOut();
                 return false;
@@ -316,11 +376,14 @@ bool BuildGpuParts(const FbxModel &model, bool dynamic, std::vector<FbxViewmodel
             outPart.material.maps[MATERIAL_MAP_DIFFUSE].color = ColorFromDiffuse(part.diffuse);
             if (tex.id != 0 && ci == 0)
                 outPart.material.maps[MATERIAL_MAP_DIFFUSE].texture = tex;
+            if (specTex.id != 0 && ci == 0)
+                outPart.material.maps[MATERIAL_MAP_SPECULAR].texture = specTex;
             out.push_back(std::move(outPart));
         }
         // A part whose texture failed to attach to any chunk (no chunks at
         // all) still needs its texture freed.
         if (tex.id != 0 && chunks.empty()) UnloadTexture(tex);
+        if (specTex.id != 0 && chunks.empty()) UnloadTexture(specTex);
     }
     return true;
 }
